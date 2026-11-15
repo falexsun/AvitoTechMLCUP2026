@@ -1,0 +1,51 @@
+# ---- Данные и артефакты (никогда не коммитим) ----
+data/raw/*
+data/interim/*
+data/processed/*
+!data/*/.gitkeep
+models/*
+!models/.gitkeep
+submissions/*
+!submissions/.gitkeep
+runs/
+outputs/
+*.parquet
+*.memmap
+*.cbm
+*.pt
+*.pth
+*.ckpt
+*.npy
+*.npz
+*.pkl
+*.joblib
+catboost_info/
+lightning_logs/
+wandb/
+mlruns/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# ---- Секреты и локальные настройки ----
+.env
+.env.*
+!.env.example
+
+# ---- IDE / OS ----
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp

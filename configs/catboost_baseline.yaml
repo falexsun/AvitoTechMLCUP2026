@@ -1,0 +1,28 @@
+# Пример конфига эксперимента. Копируйте и меняйте, не правьте чужие конфиги на лету.
+name: catboost_baseline
+seed: 666
+
+data:
+  train_files: 32      # null = все 512 файлов train; маленькое число — для быстрых итераций
+  val_files: null      # val маленький, берём целиком
+
+features:
+  - f1
+  - f2
+  - f3
+  - f4
+  - f5
+  - category_id
+  - emb_dot
+  - emb_cosine
+  - emb_missing
+
+model:
+  loss_function: YetiRank
+  eval_metric: "NDCG:type=Base"
+  learning_rate: 0.1
+  iterations: 2000
+  l2_leaf_reg: 5
+  task_type: CPU       # GPU на машине с CUDA
+  early_stopping_rounds: 100
+  verbose: 100

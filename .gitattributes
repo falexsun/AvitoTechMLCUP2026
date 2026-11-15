@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.ipynb diff=jupyternotebook
+*.parquet binary
+*.memmap binary

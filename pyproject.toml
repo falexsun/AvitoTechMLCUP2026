@@ -1,0 +1,60 @@
+[project]
+name = "avito-cup"
+version = "0.1.0"
+description = "Avito ML Cup 2026 — персональное ранжирование ленты рекомендаций"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+# Версии ядра совпадают с baselines/pyproject.toml организаторов.
+dependencies = [
+    "catboost==1.2.10",
+    "torch==2.10.0",
+    "numpy==1.26.4",
+    "polars==1.14.0",
+    "pyarrow>=17,<20",  # pyarrow 20+ требует numpy 2
+    "click==8.1.8",
+    "loguru==0.7.3",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0",
+    "scikit-learn>=1.5",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+lgbm = ["lightgbm>=4.5"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8",
+    "pytest>=8.3",
+    "pre-commit>=4.0",
+    "nbstripout>=0.8",
+    "jupyterlab>=4.3",
+    "ipykernel>=6.29",
+    "matplotlib>=3.9",
+    "seaborn>=0.13",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/avito_cup"]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["baselines"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "NPY"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
