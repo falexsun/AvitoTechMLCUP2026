@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import yaml
 
-from avito_cup.paths import AUTHOR, EXPERIMENTS_DIR
+from avito_cup.paths import AUTHOR, REPORTS_DIR
 
 
 def seed_everything(seed: int = 42) -> None:
@@ -43,9 +43,9 @@ def run_name(model: str) -> str:
 
 
 def log_experiment(name: str, config: dict, metrics: dict, notes: str = "") -> Path:
-    """Дописать строку в experiments/log.jsonl (коммитится в git — общий журнал команды)."""
-    EXPERIMENTS_DIR.mkdir(exist_ok=True)
-    path = EXPERIMENTS_DIR / "log.jsonl"
+    """Дописать строку в reports/experiments.jsonl (коммитится в git — общий журнал команды)."""
+    REPORTS_DIR.mkdir(exist_ok=True)
+    path = REPORTS_DIR / "experiments.jsonl"
     record = {
         "name": name,
         "author": AUTHOR,

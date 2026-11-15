@@ -2,7 +2,7 @@
 
 Имя: `NN-инициалы-тема.ipynb`, например `01-fa-eda.ipynb`, `02-xy-history-features.ipynb`.
 
-- Выводы ячеек не коммитятся (`nbstripout` в pre-commit) — коммитим только код.
+- Выводы ячеек в git не попадают (git-фильтр `nbstripout`, ставится через `make setup`), но локально в файле остаются.
 - В первой ячейке:
 
 ```python

@@ -1,4 +1,4 @@
 * text=auto eol=lf
-*.ipynb diff=jupyternotebook
+*.ipynb filter=nbstripout diff=ipynb
 *.parquet binary
 *.memmap binary

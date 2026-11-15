@@ -1,6 +1,6 @@
 """Проверить сабмит перед отправкой на лидерборд.
 
-uv run python scripts/validate_submission.py submissions/<name>.parquet
+uv run python scripts/validate_submission.py outputs/submissions/<name>.parquet
 """
 
 from pathlib import Path

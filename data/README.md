@@ -4,7 +4,7 @@
 «Данные для участников» соревнования на ODS:
 
 - `competition.zip` (19.2 ГБ) — train / val / test, эмбеддинги, readme, шаблон сабмита;
-- `baseline.zip` — уже лежит в `baselines/`.
+- `baseline.zip` — уже лежит в `scripts/baselines/`.
 
 Распакуйте так, чтобы получилось:
 

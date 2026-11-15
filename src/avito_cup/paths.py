@@ -16,10 +16,10 @@ def _path(env: str, default: str) -> Path:
 
 DATA_DIR = _path("AVITO_DATA_DIR", "data/raw/competition")
 CACHE_DIR = _path("AVITO_CACHE_DIR", "data/processed")
-MODELS_DIR = _path("AVITO_MODELS_DIR", "models")
-SUBMISSIONS_DIR = _path("AVITO_SUBMISSIONS_DIR", "submissions")
+MODELS_DIR = _path("AVITO_MODELS_DIR", "outputs/models")
+SUBMISSIONS_DIR = _path("AVITO_SUBMISSIONS_DIR", "outputs/submissions")
 CONFIGS_DIR = ROOT / "configs"
-EXPERIMENTS_DIR = ROOT / "experiments"
+REPORTS_DIR = ROOT / "reports"
 
 DEVICE = os.getenv("DEVICE", "cpu")
 AUTHOR = os.getenv("AUTHOR", "xx")

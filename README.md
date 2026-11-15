@@ -11,17 +11,22 @@
 
 ```text
 .
-├── baselines/              # Оригинальный код организаторов (не трогаем, только для референса)
 ├── configs/                # YAML-конфиги экспериментов (один эксперимент = один файл)
 ├── data/                   # НЕ в git (20 ГБ). Каждый скачивает сам, см. data/README.md
 │   ├── raw/competition/    #   распакованный архив: train/ val/ test/ readme.md sample_submission.parquet
 │   ├── interim/            #   промежуточные выгрузки
 │   └── processed/          #   кэш признаков (parquet)
-├── experiments/            # Журнал экспериментов (в git!) — log.jsonl + leaderboard.md
-├── models/                 # Веса моделей — НЕ в git
-├── notebooks/              # EDA и прототипы, имена: NN-инициалы-тема.ipynb
-├── reports/figures/        # Картинки для отчёта/презентации
+├── notebooks/              # EDA и прототипы, имена: NN-инициалы-тема.ipynb (01-fa-eda — полный EDA)
+├── outputs/                # НЕ в git: всё, что порождают прогоны
+│   ├── models/             #   веса моделей
+│   └── submissions/        #   сабмиты .parquet
+├── reports/                # В git: результаты и выводы
+│   ├── experiments.jsonl   #   журнал экспериментов (пишется автоматически)
+│   ├── leaderboard.md      #   журнал сабмитов на лидерборд (вручную)
+│   ├── 01_eda_summary.md   #   сводка EDA
+│   └── figures/            #   графики
 ├── scripts/                # Точки входа: обучение, предсказание, проверки
+│   └── baselines/          #   оригинальный код организаторов (не трогаем, только для референса)
 ├── src/avito_cup/          # Переиспользуемый код (импортируется из скриптов и ноутбуков)
 │   ├── paths.py            #   пути из .env
 │   ├── data.py             #   чтение лент и memmap-эмбеддингов
@@ -30,7 +35,6 @@
 │   ├── utils.py            #   сиды, конфиги, журнал экспериментов
 │   ├── features/           #   генерация признаков
 │   └── models/             #   обёртки моделей
-├── submissions/            # Сабмиты .parquet — НЕ в git (результаты пишем в experiments/leaderboard.md)
 └── tests/                  # pytest
 ```
 
@@ -62,11 +66,11 @@ make train CONFIG=configs/catboost_baseline.yaml
 
 ## Как работаем вдвоём
 
-Подробно — в [CONTRIBUTING.md](CONTRIBUTING.md). Коротко:
+Подробно — в [CONTRIBUTING.md](.github/CONTRIBUTING.md). Коротко:
 
 - `main` всегда рабочий; всё делаем в ветках `инициалы/тема` и мёржим через PR.
 - Данные, модели и сабмиты в git не кладём; кладём **код, конфиги и журнал экспериментов**.
-- Каждый эксперимент автоматически пишется в `experiments/log.jsonl`; каждый сабмит на LB — строкой в `experiments/leaderboard.md`.
+- Каждый эксперимент автоматически пишется в `reports/experiments.jsonl`; каждый сабмит на LB — строкой в `reports/leaderboard.md`.
 - Лимит 5 сабмитов/день общий — договариваемся в чате, кто сабмитит.
 
 ## Ключевые факты о данных

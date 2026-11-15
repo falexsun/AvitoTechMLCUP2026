@@ -6,6 +6,7 @@ SUB ?=
 setup:
 	uv sync --python 3.11
 	uv run pre-commit install
+	uv run nbstripout --install
 	@test -f .env || (cp .env.example .env && echo "Создан .env — поправьте AUTHOR/DEVICE/пути")
 
 lint:

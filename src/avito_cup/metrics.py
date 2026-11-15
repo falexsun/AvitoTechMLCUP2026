@@ -1,4 +1,4 @@
-"""NDCG, совпадающий с эталонным расчётом организаторов (baselines/calculate_metrics.py).
+"""NDCG, совпадающий с эталонным расчётом организаторов (scripts/baselines/calculate_metrics.py).
 
 - gain — бинарный target, discount = 1 / log2(position + 1), position с 1;
 - при равных score негативы ставятся ВЫШЕ позитивов (пессимистичные тай-брейки);

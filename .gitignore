@@ -3,12 +3,10 @@ data/raw/*
 data/interim/*
 data/processed/*
 !data/*/.gitkeep
-models/*
-!models/.gitkeep
-submissions/*
-!submissions/.gitkeep
+outputs/models/*
+outputs/submissions/*
+!outputs/*/.gitkeep
 runs/
-outputs/
 *.parquet
 *.memmap
 *.cbm

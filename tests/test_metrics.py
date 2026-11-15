@@ -5,7 +5,7 @@ from avito_cup.metrics import ndcg, ndcg_per_feed
 
 
 def reference(feed_ids, targets, scores, k=None):
-    """Прямой перенос независимой проверки из baselines/calculate_metrics.py."""
+    """Прямой перенос независимой проверки из scripts/baselines/calculate_metrics.py."""
     out = []
     for f in np.unique(feed_ids):
         m = feed_ids == f

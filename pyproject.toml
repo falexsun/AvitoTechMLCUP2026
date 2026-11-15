@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Avito ML Cup 2026 — персональное ранжирование ленты рекомендаций"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
-# Версии ядра совпадают с baselines/pyproject.toml организаторов.
+# Версии ядра совпадают с scripts/baselines/pyproject.toml организаторов.
 dependencies = [
     "catboost==1.2.10",
     "torch==2.10.0",
@@ -49,7 +49,7 @@ default = true
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-extend-exclude = ["baselines"]
+extend-exclude = ["scripts/baselines"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "NPY"]
