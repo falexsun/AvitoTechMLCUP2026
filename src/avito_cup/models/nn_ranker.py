@@ -1,0 +1,214 @@
+"""Нейросетевой ранкер: кандидаты смотрят на историю пользователя через cross-attention.
+
+Одна лента = один элемент датасета. Лосс — listwise softmax по кандидатам ленты.
+Эмбеддинги объявлений читаются из memmap своего сплита в collate (int8 -> float, нормировка).
+История обрезается до HIST_LEN самых свежих событий (позиция 0 — самое свежее).
+"""
+
+import numpy as np
+import polars as pl
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from avito_cup.data import EMB_DIM, load_item_embeddings
+
+HIST_LEN = 128
+N_CATS = 64  # category_id < 64 во всех сплитах
+N_TYPES = 16
+N_SOURCES = 32
+F_COLS = ["f1", "f2", "f3", "f4", "f5"]
+
+
+class FeedData:
+    """Плоские numpy-массивы лент одного сплита + смещения; компактно в памяти и быстро режется на ленты."""
+
+    def __init__(self, files, split: str):
+        cols = [
+            "feed_id",
+            "user_embedding",
+            "item_id",
+            "category_id",
+            *F_COLS,
+            "item_id__embedding_idx",
+            "history__category_id",
+            "history__event_type",
+            "history__event_source",
+            "history__item_id__embedding_idx",
+        ]
+        df = pl.read_parquet(files, columns=cols + (["target"] if split != "test" else []))
+        df = df.with_columns(
+            pl.col(c).list.head(HIST_LEN)
+            for c in [
+                "history__category_id",
+                "history__event_type",
+                "history__event_source",
+                "history__item_id__embedding_idx",
+            ]
+        )
+        self.split = split
+        self.feed_id = df["feed_id"].to_numpy()
+        self.user = df["user_embedding"].list.to_array(EMB_DIM).to_numpy().astype(np.int8)
+        m = df["item_id"].list.len().to_numpy()
+        h = df["history__item_id__embedding_idx"].list.len().to_numpy()
+        self.m_off = np.r_[0, np.cumsum(m)].astype(np.int64)
+        self.h_off = np.r_[0, np.cumsum(h)].astype(np.int64)
+
+        def flat(col, dtype, fill=0):
+            s = df[col].explode()
+            if len(s) != (self.h_off[-1] if col.startswith("history") else self.m_off[-1]):
+                s = s.drop_nulls()  # пустые списки истории дают null-строку при explode
+            return s.fill_null(fill).to_numpy().astype(dtype)
+
+        self.item_id = flat("item_id", np.int64)
+        self.c_idx = flat("item_id__embedding_idx", np.int64, -1)
+        self.c_cat = np.clip(flat("category_id", np.int64), 0, N_CATS - 1)
+        self.c_f = np.stack([flat(c, np.float32) for c in F_COLS], 1)
+        self.target = flat("target", np.float32) if split != "test" else None
+        self.h_idx = flat("history__item_id__embedding_idx", np.int64, -1)
+        self.h_cat = np.clip(flat("history__category_id", np.int64), 0, N_CATS - 1)
+        self.h_type = np.clip(flat("history__event_type", np.int64), 0, N_TYPES - 1)
+        self.h_src = np.clip(flat("history__event_source", np.int64), 0, N_SOURCES - 1)
+
+    def __len__(self):
+        return len(self.feed_id)
+
+
+class FeedDataset(torch.utils.data.Dataset):
+    def __init__(self, data: FeedData):
+        self.d = data
+
+    def __len__(self):
+        return len(self.d)
+
+    def __getitem__(self, i):
+        return i
+
+
+def _gather(emb, idx: np.ndarray) -> np.ndarray:
+    """Нормированные float32 векторы; -1 -> нулевой вектор. Уникальные индексы, отсортированные — быстрее для memmap."""
+    out = np.zeros((len(idx), EMB_DIM), dtype=np.float32)
+    ok = idx >= 0
+    if ok.any():
+        uniq, inv = np.unique(idx[ok], return_inverse=True)
+        v = np.asarray(emb[uniq], dtype=np.float32)
+        v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-6)
+        out[ok] = v[inv]
+    return out
+
+
+class Collate:
+    """Собирает батч лент с паддингом. Работает в воркерах DataLoader (memmap открывается лениво)."""
+
+    def __init__(self, data: FeedData):
+        self.d = data
+        self.emb = None
+
+    def __call__(self, ids):
+        d = self.d
+        if self.emb is None:
+            self.emb = load_item_embeddings(d.split)
+        ids = np.asarray(ids)
+        m = d.m_off[ids + 1] - d.m_off[ids]
+        h = d.h_off[ids + 1] - d.h_off[ids]
+        b, mm, hm = len(ids), int(m.max()), max(int(h.max()), 1)
+
+        c_rows = np.concatenate([np.arange(d.m_off[i], d.m_off[i + 1]) for i in ids])
+        h_rows = np.concatenate([np.arange(d.h_off[i], d.h_off[i + 1]) for i in ids]) if h.sum() else np.zeros(0, int)
+        c_b = np.repeat(np.arange(b), m)
+        c_p = np.concatenate([np.arange(k) for k in m])
+        h_b = np.repeat(np.arange(b), h)
+        h_p = np.concatenate([np.arange(k) for k in h]) if h.sum() else np.zeros(0, int)
+
+        def pad(shape, values, bi, pi, dtype, fill=0):
+            out = np.full(shape, fill, dtype=dtype)
+            out[bi, pi] = values
+            return torch.from_numpy(out)
+
+        batch = {
+            "c_emb": pad((b, mm, EMB_DIM), _gather(self.emb, d.c_idx[c_rows]), c_b, c_p, np.float32),
+            "c_miss": pad((b, mm), d.c_idx[c_rows] < 0, c_b, c_p, np.float32),
+            "c_cat": pad((b, mm), d.c_cat[c_rows], c_b, c_p, np.int64),
+            "c_f": pad((b, mm, len(F_COLS)), d.c_f[c_rows], c_b, c_p, np.float32),
+            "c_mask": pad((b, mm), True, c_b, c_p, bool, False),
+            "h_emb": pad((b, hm, EMB_DIM), _gather(self.emb, d.h_idx[h_rows]), h_b, h_p, np.float32),
+            "h_cat": pad((b, hm), d.h_cat[h_rows], h_b, h_p, np.int64),
+            "h_type": pad((b, hm), d.h_type[h_rows], h_b, h_p, np.int64),
+            "h_src": pad((b, hm), d.h_src[h_rows], h_b, h_p, np.int64),
+            "h_mask": pad((b, hm), True, h_b, h_p, bool, False),
+            "user": torch.from_numpy(d.user[ids].astype(np.float32)),
+            "rows": torch.from_numpy(c_rows),
+        }
+        u = batch["user"]
+        batch["user"] = u / u.norm(dim=1, keepdim=True).clamp_min(1e-6)
+        if d.target is not None:
+            batch["target"] = pad((b, mm), d.target[c_rows], c_b, c_p, np.float32)
+        return batch
+
+
+class Block(nn.Module):
+    """Pre-norm: self-attention кандидатов, cross-attention на историю, FFN."""
+
+    def __init__(self, dim: int, heads: int, dropout: float):
+        super().__init__()
+        self.n1, self.n2, self.n3 = nn.LayerNorm(dim), nn.LayerNorm(dim), nn.LayerNorm(dim)
+        self.self_attn = nn.MultiheadAttention(dim, heads, dropout=dropout, batch_first=True)
+        self.cross_attn = nn.MultiheadAttention(dim, heads, dropout=dropout, batch_first=True)
+        self.ffn = nn.Sequential(nn.Linear(dim, dim * 2), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim * 2, dim))
+
+    def forward(self, x, c_pad, hist, h_pad):
+        y = self.n1(x)
+        x = x + self.self_attn(y, y, y, key_padding_mask=c_pad, need_weights=False)[0]
+        y = self.n2(x)
+        x = x + self.cross_attn(y, hist, hist, key_padding_mask=h_pad, need_weights=False)[0]
+        return x + self.ffn(self.n3(x))
+
+
+class HistoryRanker(nn.Module):
+    def __init__(self, dim: int = 128, heads: int = 4, layers: int = 2, dropout: float = 0.1):
+        super().__init__()
+        self.item_proj = nn.Linear(EMB_DIM, dim)
+        self.cat = nn.Embedding(N_CATS, dim)
+        self.c_extra = nn.Linear(len(F_COLS) + 1 + 4, dim)  # f1..f5, missing, 4 «ручных» сходства
+        self.h_type = nn.Embedding(N_TYPES, dim)
+        self.h_src = nn.Embedding(N_SOURCES, dim)
+        self.h_pos = nn.Embedding(HIST_LEN, dim)
+        self.user_proj = nn.Linear(EMB_DIM, dim)
+        self.h_norm = nn.LayerNorm(dim)
+        self.blocks = nn.ModuleList(Block(dim, heads, dropout) for _ in range(layers))
+        self.head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
+
+    def forward(self, b):
+        c_emb, h_emb, h_mask = b["c_emb"], b["h_emb"], b["h_mask"]
+        # «ручные» сходства: с пользователем, max/mean по истории, max по свежим 20 — сильные сигналы из EDA
+        sim = torch.einsum("bmd,bhd->bmh", c_emb, h_emb).masked_fill(~h_mask[:, None, :], -2.0)
+        has_h = h_mask.any(1)[:, None]
+        s_max = torch.where(has_h, sim.max(-1).values, torch.zeros_like(sim[..., 0]))
+        cnt = h_mask.sum(1).clamp_min(1)[:, None]
+        s_mean = (sim.clamp_min(-1.0) * h_mask[:, None, :]).sum(-1) / cnt
+        recent = h_mask & (torch.arange(h_mask.shape[1], device=h_mask.device) < 20)
+        s_r20 = sim.masked_fill(~recent[:, None, :], -2.0).max(-1).values.clamp_min(-1.0)
+        s_user = torch.einsum("bmd,bd->bm", c_emb, b["user"])
+        extra = torch.cat([b["c_f"], b["c_miss"][..., None], torch.stack([s_user, s_max, s_mean, s_r20], -1)], -1)
+
+        x = self.item_proj(c_emb) + self.cat(b["c_cat"]) + self.c_extra(extra)
+        pos = torch.arange(h_emb.shape[1], device=h_emb.device).clamp_max(HIST_LEN - 1)
+        hist = self.item_proj(h_emb) + self.cat(b["h_cat"]) + self.h_type(b["h_type"]) + self.h_src(b["h_src"])
+        hist = hist + self.h_pos(pos)[None]
+        user = self.user_proj(b["user"])[:, None, :]
+        hist = self.h_norm(torch.cat([user, hist], 1))  # токен пользователя — всегда доступный ключ
+        h_pad = torch.cat([torch.zeros_like(h_mask[:, :1]), ~h_mask], 1)
+        c_pad = ~b["c_mask"]
+        for blk in self.blocks:
+            x = blk(x, c_pad, hist, h_pad)
+        return self.head(x).squeeze(-1).masked_fill(c_pad, -1e4)
+
+
+def listwise_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Softmax CE по ленте: среднее -log p(позитив) по позитивам, затем среднее по лентам с позитивами."""
+    logp = F.log_softmax(scores.float().masked_fill(~mask, -1e4), dim=1)
+    pos = target * mask
+    n_pos = pos.sum(1)
+    per_feed = -(logp * pos).sum(1) / n_pos.clamp_min(1)
+    has = n_pos > 0
+    return per_feed[has].mean() if has.any() else scores.sum() * 0

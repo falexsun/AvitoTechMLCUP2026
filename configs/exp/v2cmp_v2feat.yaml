@@ -1,0 +1,103 @@
+# Сравнение v1 vs v2: признаки v2 (внутри категории + статистики объявлений)
+name: v2cmp_v2feat
+seed: 666
+data:
+  version: v2
+  train_files: 64
+features:
+- f1
+- f2
+- f3
+- f4
+- f5
+- category_id
+- emb_dot
+- emb_cosine
+- emb_missing
+- h_cos_max
+- h_cos_mean
+- h_cos_top5
+- h_cos_wmean
+- h_cos_max_r5
+- h_cos_max_r20
+- h_cos_max_r50
+- h_cos_mean_r5
+- h_cos_mean_r20
+- h_cos_mean_r50
+- h_cos_max_view
+- h_cos_max_act
+- h_cos_mean_act
+- h_cos_max_t2
+- h_cos_max_t3
+- h_cos_max_t4
+- h_argmax_pos
+- h_prof_cos
+- h_prof_act_cos
+- h_prof_r20_cos
+- h_n_sim75
+- h_n_sim90
+- h_cat_cnt
+- h_cat_share
+- h_cat_cnt_act
+- h_cat_share_act
+- h_cat_cnt_r20
+- h_cat_first_pos
+- M
+- H
+- H_emb
+- h_act_share
+- h_n_cats
+- feed_cat_share
+- ue_zero
+- emb_cosine_rank
+- emb_cosine_dmean
+- h_cos_max_rank
+- h_cos_max_dmean
+- h_cos_wmean_rank
+- h_cos_wmean_dmean
+- h_cos_mean_r20_rank
+- h_cos_mean_r20_dmean
+- h_prof_cos_rank
+- h_prof_cos_dmean
+- h_cat_share_rank
+- h_cat_share_dmean
+- f1_rank
+- f1_dmean
+- hc_cos_max
+- hc_cos_mean
+- hc_cos_max_r20
+- hc_cos_max_act
+- hc_argmax_pos
+- it_ctr
+- it_posn
+- it_shows_log
+- it_split_freq
+- f2_rank
+- f2_dmean
+- f3_rank
+- f3_dmean
+- f4_rank
+- f4_dmean
+- f5_rank
+- f5_dmean
+- hc_cos_max_rank
+- hc_cos_max_dmean
+- it_ctr_rank
+- it_ctr_dmean
+- it_posn_rank
+- it_posn_dmean
+- it_split_freq_rank
+- it_split_freq_dmean
+cat_features: []
+model:
+  loss_function: YetiRank
+  eval_metric: NDCG:type=Base
+  learning_rate: 0.15
+  iterations: 4000
+  l2_leaf_reg: 5
+  task_type: GPU
+  devices: '0'
+  gpu_ram_part: 0.3
+  thread_count: 10
+  early_stopping_rounds: 100
+  verbose: 100

@@ -45,7 +45,10 @@ CAT_FEATURES = [
     "h_cat_first_pos",
 ]
 FEED_FEATURES = ["M", "H", "H_emb", "h_act_share", "h_n_cats", "feed_cat_share", "ue_zero"]
-FEATURES = [*EMB_FEATURES, *CAT_FEATURES, *FEED_FEATURES]
+FEATURES = [*EMB_FEATURES, *CAT_FEATURES, *FEED_FEATURES]  # набор v1
+# v2: сходство только с событиями истории из той же категории, что и кандидат (NaN — таких событий нет)
+SAMECAT_FEATURES = ["hc_cos_max", "hc_cos_mean", "hc_cos_max_r20", "hc_cos_max_act", "hc_argmax_pos"]
+FEATURES_V2 = [*FEATURES, *SAMECAT_FEATURES]
 
 # Признаки, для которых добавляем относительные версии внутри ленты (ранг и отклонение от среднего).
 RELATIVE_BASE = ["emb_cosine", "h_cos_max", "h_cos_wmean", "h_cos_mean_r20", "h_prof_cos", "h_cat_share", "f1"]
@@ -106,12 +109,14 @@ def _profile_cos(cn: np.ndarray, hv: np.ndarray, mask: np.ndarray) -> np.ndarray
     return cn @ (centroid / norm)
 
 
-def _feed_emb_features(cn: np.ndarray, hv: np.ndarray, hpos: np.ndarray, htype: np.ndarray) -> np.ndarray:
-    """cn — нормированные кандидаты (M, d); hv — нормированные события истории с эмбеддингом (K, d)."""
+def _feed_emb_features(cn: np.ndarray, hv: np.ndarray, hpos: np.ndarray, htype: np.ndarray):
+    """cn — нормированные кандидаты (M, d); hv — нормированные события истории с эмбеддингом (K, d).
+
+    Возвращает (признаки (M, len(EMB_FEATURES)), матрицу косинусов (M, K) или None)."""
     m, k = cn.shape[0], hv.shape[0]
     out = np.full((m, len(EMB_FEATURES)), np.nan, dtype=np.float32)
     if k == 0:
-        return out
+        return out, None
     s = cn @ hv.T  # (M, K) косинусы
     act = htype != VIEW
     w = DECAY ** hpos.astype(np.float32)
@@ -134,11 +139,33 @@ def _feed_emb_features(cn: np.ndarray, hv: np.ndarray, hpos: np.ndarray, htype: 
     ]
     for j, col in enumerate(cols):
         out[:, j] = col
+    return out, s
+
+
+def _feed_samecat_features(s, ccat: np.ndarray, hcat: np.ndarray, hpos: np.ndarray, htype: np.ndarray) -> np.ndarray:
+    """Сходства кандидата только с событиями истории его категории. s — (M, K), hcat/hpos/htype — длины K."""
+    out = np.full((len(ccat), len(SAMECAT_FEATURES)), np.nan, dtype=np.float32)
+    if s is None:
+        return out
+    act = htype != VIEW
+    for c in np.unique(ccat):
+        cols = hcat == c
+        if not cols.any():
+            continue
+        rows = np.flatnonzero(ccat == c)
+        sub = s[np.ix_(rows, np.flatnonzero(cols))]
+        out[rows, 0] = sub.max(1)
+        out[rows, 1] = sub.mean(1)
+        out[rows, 2] = _masked_max(s[rows], cols & (hpos < 20))
+        out[rows, 3] = _masked_max(s[rows], cols & act)
+        out[rows, 4] = hpos[cols][sub.argmax(1)]
     return out
 
 
-def history_features(feeds: pl.DataFrame, emb: np.memmap) -> pl.DataFrame:
-    """feeds — НЕразвёрнутые ленты одного файла. Возвращает признаки в порядке explode() кандидатов."""
+def history_features(feeds: pl.DataFrame, emb: np.memmap, samecat: bool = False) -> pl.DataFrame:
+    """feeds — НЕразвёрнутые ленты одного файла. Возвращает признаки в порядке explode() кандидатов.
+
+    samecat=True добавляет SAMECAT_FEATURES (набор v2)."""
     m_len = feeds["item_id"].list.len().to_numpy()
     h_len = feeds["history__item_id"].list.len().to_numpy()
     m_off = np.r_[0, np.cumsum(m_len)]
@@ -162,6 +189,7 @@ def history_features(feeds: pl.DataFrame, emb: np.memmap) -> pl.DataFrame:
     emb_out = np.empty((m_off[-1], len(EMB_FEATURES)), dtype=np.float32)
     cat_out = np.empty((m_off[-1], len(CAT_FEATURES)), dtype=np.float32)
     feed_out = np.empty((m_off[-1], len(FEED_FEATURES)), dtype=np.float32)
+    same_out = np.empty((m_off[-1], len(SAMECAT_FEATURES)), dtype=np.float32) if samecat else None
     for i in range(len(feeds)):
         cs, ce, hs, he = m_off[i], m_off[i + 1], h_off[i], h_off[i + 1]
         cn, ccat = cn_all[cs:ce], c_cat[cs:ce]
@@ -169,9 +197,14 @@ def history_features(feeds: pl.DataFrame, emb: np.memmap) -> pl.DataFrame:
         ok = hidx >= 0
         hpos = np.flatnonzero(ok)
 
-        block = _feed_emb_features(cn, hv_all[hs:he][ok], hpos, htype[ok])
-        block[c_idx[cs:ce] < 0] = np.nan  # у кандидата нет эмбеддинга — сходства не определены
+        block, sims = _feed_emb_features(cn, hv_all[hs:he][ok], hpos, htype[ok])
+        no_emb = c_idx[cs:ce] < 0
+        block[no_emb] = np.nan  # у кандидата нет эмбеддинга — сходства не определены
         emb_out[cs:ce] = block
+        if samecat:
+            same = _feed_samecat_features(sims, ccat, hcat[ok], hpos, htype[ok])
+            same[no_emb] = np.nan
+            same_out[cs:ce] = same
 
         n_hist = he - hs
         act = htype != VIEW
@@ -193,8 +226,10 @@ def history_features(feeds: pl.DataFrame, emb: np.memmap) -> pl.DataFrame:
         feed_out[cs:ce, 5] = _count_lookup(ccat, ccat) / m
         feed_out[cs:ce, 6] = ue_zero[i]
 
-    data = np.concatenate([emb_out, cat_out, feed_out], axis=1)
-    return pl.DataFrame(data, schema=dict.fromkeys(FEATURES, pl.Float32))
+    parts, names = [emb_out, cat_out, feed_out], FEATURES
+    if samecat:
+        parts, names = [*parts, same_out], FEATURES_V2
+    return pl.DataFrame(np.concatenate(parts, axis=1), schema=dict.fromkeys(names, pl.Float32))
 
 
 def add_relative_features(rows: pl.DataFrame, cols: list[str] = RELATIVE_BASE) -> pl.DataFrame:

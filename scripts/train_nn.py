@@ -1,0 +1,154 @@
+"""Обучить нейросетевой ранкер (cross-attention на историю, listwise softmax) и оценить на val.
+
+uv run python scripts/train_nn.py --train-files 128 --epochs 3
+uv run python scripts/train_nn.py --train-files 512 --epochs 2 --predict
+
+Лучший по val NDCG чекпоинт сохраняется в outputs/models/<run>/model.pt; val-скоры — в val_scores.parquet (для ансамбля).
+"""
+
+import time
+
+import click
+import numpy as np
+import polars as pl
+import torch
+from loguru import logger
+
+from avito_cup.data import impression_files
+from avito_cup.metrics import evaluate
+from avito_cup.models.nn_ranker import Collate, FeedData, FeedDataset, HistoryRanker, listwise_loss
+from avito_cup.paths import MODELS_DIR, SUBMISSIONS_DIR
+from avito_cup.submission import save_submission
+from avito_cup.utils import log_experiment, run_name, seed_everything
+
+
+def pick(files, n):
+    if not n or n >= len(files):
+        return files
+    return [files[i] for i in np.linspace(0, len(files) - 1, n).round().astype(int)]
+
+
+def loader(data: FeedData, batch: int, workers: int, shuffle: bool):
+    return torch.utils.data.DataLoader(
+        FeedDataset(data),
+        batch_size=batch,
+        shuffle=shuffle,
+        collate_fn=Collate(data),
+        num_workers=workers,
+        persistent_workers=workers > 0,
+        pin_memory=True,
+        prefetch_factor=4 if workers else None,
+    )
+
+
+def to_device(b, device):
+    return {k: v.to(device, non_blocking=True) for k, v in b.items()}
+
+
+@torch.no_grad()
+def predict(model, data: FeedData, batch: int, workers: int, device) -> np.ndarray:
+    model.eval()
+    scores = np.zeros(data.m_off[-1], dtype=np.float32)
+    for b in loader(data, batch, workers, shuffle=False):
+        rows = b.pop("rows").numpy()
+        b.pop("target", None)
+        b = to_device(b, device)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            s = model(b)
+        scores[rows] = s.float()[b["c_mask"]].cpu().numpy()
+    model.train()
+    return scores
+
+
+def val_metrics(model, val: FeedData, batch, workers, device):
+    s = predict(model, val, batch, workers, device)
+    frame = pl.DataFrame({"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "target": val.target, "score": s})
+    return evaluate(frame), s
+
+
+@click.command()
+@click.option("--name", default="nn_history")
+@click.option("--train-files", type=int, default=128)
+@click.option("--epochs", type=int, default=3)
+@click.option("--batch", type=int, default=128)
+@click.option("--lr", type=float, default=1e-3)
+@click.option("--dim", type=int, default=128)
+@click.option("--layers", type=int, default=2)
+@click.option("--dropout", type=float, default=0.1)
+@click.option("--workers", type=int, default=8)
+@click.option("--evals-per-epoch", type=int, default=4)
+@click.option("--seed", type=int, default=42)
+@click.option("--predict", "do_predict", is_flag=True)
+@click.option("--notes", default="")
+def main(name, train_files, epochs, batch, lr, dim, layers, dropout, workers, evals_per_epoch, seed, do_predict, notes):
+    seed_everything(seed)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    run = run_name(name)
+    out_dir = MODELS_DIR / run
+    out_dir.mkdir(parents=True)
+    cfg = dict(train_files=train_files, epochs=epochs, batch=batch, lr=lr, dim=dim, layers=layers, dropout=dropout)
+
+    t = time.time()
+    train = FeedData(pick(impression_files("train"), train_files), "train")
+    val = FeedData(impression_files("val"), "val")
+    logger.info(f"данные: train {len(train):,} лент, val {len(val):,} лент, {time.time() - t:.0f} с")
+
+    model = HistoryRanker(dim=dim, layers=layers, dropout=dropout).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    dl = loader(train, batch, workers, shuffle=True)
+    total = epochs * len(dl)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=total, pct_start=0.05)
+    eval_every = max(1, len(dl) // evals_per_epoch)
+    logger.info(f"модель {n_params:,} параметров; {len(dl):,} шагов на эпоху, оценка каждые {eval_every}")
+
+    best, best_scores, history, step = -1.0, None, [], 0
+    for epoch in range(epochs):
+        t, run_loss = time.time(), 0.0
+        for i, b in enumerate(dl, 1):
+            b.pop("rows")
+            b = to_device(b, device)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                scores = model(b)
+            loss = listwise_loss(scores, b["target"], b["c_mask"])
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            step += 1
+            run_loss += loss.item()
+            if i % 200 == 0:
+                logger.info(f"эпоха {epoch + 1} шаг {i}/{len(dl)} loss {run_loss / 200:.4f} ({time.time() - t:.0f} с)")
+                run_loss = 0.0
+            if i % eval_every == 0 or i == len(dl):
+                m, s = val_metrics(model, val, 256, workers, device)
+                history.append({"epoch": epoch + 1, "step": step, **m})
+                logger.info(f"val: эпоха {epoch + 1} шаг {i}: ndcg {m['ndcg']:.4f} (лучший {max(best, m['ndcg']):.4f})")
+                if m["ndcg"] > best:
+                    best, best_scores = m["ndcg"], s
+                    torch.save({"model": model.state_dict(), "cfg": cfg}, out_dir / "model.pt")
+
+    pl.DataFrame(
+        {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": best_scores}
+    ).write_parquet(out_dir / "val_scores.parquet")
+    metrics = {"ndcg": best, "params": n_params, "history": history}
+    log_experiment(run, cfg, metrics, notes)
+    logger.info(f"лучший val NDCG {best:.4f}")
+
+    if do_predict:
+        model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
+        del train
+        test = FeedData(impression_files("test"), "test")
+        s = predict(model, test, 256, workers, device)
+        sub = pl.DataFrame(
+            {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
+        )
+        sub.write_parquet(out_dir / "test_scores.parquet")
+        path = save_submission(sub, SUBMISSIONS_DIR / f"{run}.parquet")
+        logger.info(f"submission -> {path}")
+
+
+if __name__ == "__main__":
+    main()
