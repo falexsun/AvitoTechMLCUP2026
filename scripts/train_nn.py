@@ -7,6 +7,7 @@ uv run python scripts/train_nn.py --train-files 512 --epochs 2 --predict
 """
 
 import time
+from pathlib import Path
 
 import click
 import numpy as np
@@ -66,6 +67,28 @@ def val_metrics(model, val: FeedData, batch, workers, device):
     return evaluate(frame), s
 
 
+def rescore_model(model_dir: str, workers: int) -> None:
+    """Пересчитать val_scores/test_scores сохранённой модели текущим кодом (например, после фикса точности)."""
+    out_dir = Path(model_dir)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ckpt = torch.load(out_dir / "model.pt", weights_only=True)
+    c = ckpt["cfg"]
+    model = HistoryRanker(dim=c["dim"], layers=c["layers"], dropout=c["dropout"]).to(device)
+    model.load_state_dict(ckpt["model"])
+    val = FeedData(impression_files("val"), "val")
+    m, s = val_metrics(model, val, 256, workers, device)
+    logger.info(f"{out_dir.name}: val ndcg {m['ndcg']:.4f}")
+    rows = {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": s}
+    pl.DataFrame(rows).write_parquet(out_dir / "val_scores.parquet")
+    test = FeedData(impression_files("test"), "test")
+    s = predict(model, test, 256, workers, device)
+    rows = {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
+    pl.DataFrame(rows).write_parquet(out_dir / "test_scores.parquet")
+    log_experiment(
+        f"{out_dir.name}_rescore", {"model_dir": str(out_dir), **c}, m, "пересчёт скоров с головой в float32"
+    )
+
+
 @click.command()
 @click.option("--name", default="nn_history")
 @click.option("--train-files", type=int, default=128)
@@ -80,7 +103,27 @@ def val_metrics(model, val: FeedData, batch, workers, device):
 @click.option("--seed", type=int, default=42)
 @click.option("--predict", "do_predict", is_flag=True)
 @click.option("--notes", default="")
-def main(name, train_files, epochs, batch, lr, dim, layers, dropout, workers, evals_per_epoch, seed, do_predict, notes):
+@click.option(
+    "--rescore", type=click.Path(exists=True), default=None, help="Папка модели: только пересчитать скоры val/test."
+)
+def main(
+    name,
+    train_files,
+    epochs,
+    batch,
+    lr,
+    dim,
+    layers,
+    dropout,
+    workers,
+    evals_per_epoch,
+    seed,
+    do_predict,
+    notes,
+    rescore,
+):
+    if rescore:
+        return rescore_model(rescore, workers)
     seed_everything(seed)
     torch.backends.cuda.matmul.allow_tf32 = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

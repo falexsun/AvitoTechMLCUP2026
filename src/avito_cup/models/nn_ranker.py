@@ -202,7 +202,10 @@ class HistoryRanker(nn.Module):
         c_pad = ~b["c_mask"]
         for blk in self.blocks:
             x = blk(x, c_pad, hist, h_pad)
-        return self.head(x).squeeze(-1).masked_fill(c_pad, -1e4)
+        # голова — в float32: в bf16 у скоров ~3 значащих цифры, и четверть кандидатов ленты получала ничьи
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            out = self.head(x.float()).squeeze(-1)
+        return out.masked_fill(c_pad, -1e4)
 
 
 def listwise_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
