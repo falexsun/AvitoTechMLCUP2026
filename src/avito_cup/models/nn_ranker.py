@@ -14,6 +14,7 @@ from torch import nn
 from avito_cup.data import EMB_DIM, load_item_embeddings
 
 HIST_LEN = 128
+CAT_TOKENS = 16  # сколько категорий истории (самых частых) превращаем в токены-агрегаты
 N_CATS = 64  # category_id < 64 во всех сплитах
 N_TYPES = 16
 N_SOURCES = 32
@@ -23,7 +24,7 @@ F_COLS = ["f1", "f2", "f3", "f4", "f5"]
 class FeedData:
     """Плоские numpy-массивы лент одного сплита + смещения; компактно в памяти и быстро режется на ленты."""
 
-    def __init__(self, files, split: str, hist_len: int = HIST_LEN):
+    def __init__(self, files, split: str, hist_len: int = HIST_LEN, cat_tokens: bool = False):
         cols = [
             "feed_id",
             "user_embedding",
@@ -37,6 +38,9 @@ class FeedData:
             "history__item_id__embedding_idx",
         ]
         df = pl.read_parquet(files, columns=cols + (["target"] if split != "test" else []))
+        self.cat_tokens = cat_tokens
+        if cat_tokens:  # агрегаты по ВСЕЙ истории (до обрезки до hist_len)
+            self._build_cat_tokens(df)
         df = df.with_columns(
             pl.col(c).list.head(hist_len)
             for c in [
@@ -69,6 +73,32 @@ class FeedData:
         self.h_cat = np.clip(flat("history__category_id", np.int16), 0, N_CATS - 1)
         self.h_type = np.clip(flat("history__event_type", np.int8), 0, N_TYPES - 1)
         self.h_src = np.clip(flat("history__event_source", np.int8), 0, N_SOURCES - 1)
+
+    def _build_cat_tokens(self, df: pl.DataFrame) -> None:
+        """Токен на категорию истории: число событий, число действий, позиция самого свежего (до CAT_TOKENS штук)."""
+        ex = (
+            df.select(
+                pl.int_range(pl.len()).alias("r"),
+                pl.col("history__category_id").alias("cat"),
+                pl.col("history__event_type").alias("typ"),
+            )
+            .with_columns(pl.int_ranges(0, pl.col("cat").list.len()).alias("pos"))
+            .explode("cat", "typ", "pos")
+            .drop_nulls("cat")
+            .group_by("r", "cat")
+            .agg(n=pl.len(), n_act=(pl.col("typ") != 1).sum(), first=pl.col("pos").min())
+            .sort(["r", "n"], descending=[False, True])
+            .group_by("r", maintain_order=True)
+            .head(CAT_TOKENS)
+        )
+        counts = np.zeros(len(df), dtype=np.int64)
+        r = ex["r"].to_numpy()
+        np.add.at(counts, r, 1)
+        self.t_off = np.r_[0, np.cumsum(counts)].astype(np.int64)
+        self.t_cat = np.clip(ex["cat"].to_numpy(), 0, N_CATS - 1).astype(np.int16)
+        self.t_feat = np.stack(
+            [np.log1p(ex["n"].to_numpy()), np.log1p(ex["n_act"].to_numpy()), ex["first"].to_numpy() / 256.0], 1
+        ).astype(np.float32)
 
     def __len__(self):
         return len(self.feed_id)
@@ -144,6 +174,17 @@ class Collate:
         batch["user"] = u / u.norm(dim=1, keepdim=True).clamp_min(1e-6)
         if d.target is not None:
             batch["target"] = pad((b, mm), d.target[c_rows], c_b, c_p, np.float32)
+        if d.cat_tokens:
+            k = d.t_off[ids + 1] - d.t_off[ids]
+            km = max(int(k.max()), 1)
+            t_rows = (
+                np.concatenate([np.arange(d.t_off[i], d.t_off[i + 1]) for i in ids]) if k.sum() else np.zeros(0, int)
+            )
+            t_b = np.repeat(np.arange(b), k)
+            t_p = np.concatenate([np.arange(j) for j in k]) if k.sum() else np.zeros(0, int)
+            batch["t_cat"] = pad((b, km), d.t_cat[t_rows], t_b, t_p, np.int64)
+            batch["t_feat"] = pad((b, km, 3), d.t_feat[t_rows], t_b, t_p, np.float32)
+            batch["t_mask"] = pad((b, km), True, t_b, t_p, bool, False)
         return batch
 
 
@@ -166,9 +207,20 @@ class Block(nn.Module):
 
 
 class HistoryRanker(nn.Module):
-    def __init__(self, dim: int = 128, heads: int = 4, layers: int = 2, dropout: float = 0.1, hist_len: int = HIST_LEN):
+    def __init__(
+        self,
+        dim: int = 128,
+        heads: int = 4,
+        layers: int = 2,
+        dropout: float = 0.1,
+        hist_len: int = HIST_LEN,
+        cat_tokens: bool = False,
+    ):
         super().__init__()
         self.hist_len = hist_len
+        if cat_tokens:  # токены-агрегаты по категориям — дополнительные ключи cross-attention
+            self.t_proj = nn.Linear(3, dim)
+            self.t_type = nn.Parameter(torch.zeros(dim))
         self.item_proj = nn.Linear(EMB_DIM, dim)
         self.cat = nn.Embedding(N_CATS, dim)
         self.c_extra = nn.Linear(len(F_COLS) + 1 + 4, dim)  # f1..f5, missing, 4 «ручных» сходства
@@ -198,8 +250,12 @@ class HistoryRanker(nn.Module):
         hist = self.item_proj(h_emb) + self.cat(b["h_cat"]) + self.h_type(b["h_type"]) + self.h_src(b["h_src"])
         hist = hist + self.h_pos(pos)[None]
         user = self.user_proj(b["user"])[:, None, :]
-        hist = self.h_norm(torch.cat([user, hist], 1))  # токен пользователя — всегда доступный ключ
-        h_pad = torch.cat([torch.zeros_like(h_mask[:, :1]), ~h_mask], 1)
+        keys, pads = [user, hist], [torch.zeros_like(h_mask[:, :1]), ~h_mask]  # токен пользователя всегда доступен
+        if "t_cat" in b:
+            keys.append(self.cat(b["t_cat"]) + self.t_proj(b["t_feat"]) + self.t_type)
+            pads.append(~b["t_mask"])
+        hist = self.h_norm(torch.cat(keys, 1))
+        h_pad = torch.cat(pads, 1)
         c_pad = ~b["c_mask"]
         for blk in self.blocks:
             x = blk(x, c_pad, hist, h_pad)

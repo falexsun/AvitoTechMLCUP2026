@@ -73,15 +73,15 @@ def rescore_model(model_dir: str, workers: int) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(out_dir / "model.pt", weights_only=True)
     c = ckpt["cfg"]
-    hl = c.get("hist_len", HIST_LEN)
-    model = HistoryRanker(dim=c["dim"], layers=c["layers"], dropout=c["dropout"], hist_len=hl).to(device)
+    hl, ct = c.get("hist_len", HIST_LEN), c.get("cat_tokens", False)
+    model = HistoryRanker(dim=c["dim"], layers=c["layers"], dropout=c["dropout"], hist_len=hl, cat_tokens=ct).to(device)
     model.load_state_dict(ckpt["model"])
-    val = FeedData(impression_files("val"), "val", hl)
+    val = FeedData(impression_files("val"), "val", hl, ct)
     m, s = val_metrics(model, val, 256, workers, device)
     logger.info(f"{out_dir.name}: val ndcg {m['ndcg']:.4f}")
     rows = {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "val_scores.parquet")
-    test = FeedData(impression_files("test"), "test", hl)
+    test = FeedData(impression_files("test"), "test", hl, ct)
     s = predict(model, test, 256, workers, device)
     rows = {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "test_scores.parquet")
@@ -109,6 +109,14 @@ def rescore_model(model_dir: str, workers: int) -> None:
 )
 @click.option("--hist-len", type=int, default=HIST_LEN)
 @click.option("--loss", "loss_name", type=click.Choice(list(LOSSES)), default="softmax")
+@click.option("--cat-tokens", is_flag=True, help="Добавить токены-агрегаты по категориям всей истории.")
+@click.option(
+    "--half",
+    type=click.Choice(["none", "complement"]),
+    default="none",
+    help="complement — учиться на 256 файлах train, НЕ входящих в кэш признаков (для stacking в CatBoost).",
+)
+@click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
     train_files,
@@ -126,6 +134,9 @@ def main(
     rescore,
     hist_len,
     loss_name,
+    cat_tokens,
+    half,
+    score_train,
 ):
     if rescore:
         return rescore_model(rescore, workers)
@@ -146,14 +157,23 @@ def main(
         hist_len=hist_len,
         loss=loss_name,
         seed=seed,
+        cat_tokens=cat_tokens,
+        half=half,
     )
 
     t = time.time()
-    train = FeedData(pick(impression_files("train"), train_files), "train", hist_len)
-    val = FeedData(impression_files("val"), "val", hist_len)
+    all_train = impression_files("train")
+    cache_set = pick(all_train, 256)  # те же файлы, что в кэше признаков v1/v2 для CatBoost
+    if half == "complement":
+        names = {f.name for f in cache_set}
+        train_list = [f for f in all_train if f.name not in names]
+    else:
+        train_list = pick(all_train, train_files)
+    train = FeedData(train_list, "train", hist_len, cat_tokens)
+    val = FeedData(impression_files("val"), "val", hist_len, cat_tokens)
     logger.info(f"данные: train {len(train):,} лент, val {len(val):,} лент, {time.time() - t:.0f} с")
 
-    model = HistoryRanker(dim=dim, layers=layers, dropout=dropout, hist_len=hist_len).to(device)
+    model = HistoryRanker(dim=dim, layers=layers, dropout=dropout, hist_len=hist_len, cat_tokens=cat_tokens).to(device)
     loss_fn = LOSSES[loss_name]
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
@@ -200,7 +220,7 @@ def main(
     if do_predict:
         model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
         del train
-        test = FeedData(impression_files("test"), "test", hist_len)
+        test = FeedData(impression_files("test"), "test", hist_len, cat_tokens)
         s = predict(model, test, 256, workers, device)
         sub = pl.DataFrame(
             {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
@@ -208,6 +228,17 @@ def main(
         sub.write_parquet(out_dir / "test_scores.parquet")
         path = save_submission(sub, SUBMISSIONS_DIR / f"{run}.parquet")
         logger.info(f"submission -> {path}")
+
+    if score_train:
+        model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
+        parts = []
+        for i in range(0, len(cache_set), 64):
+            part = FeedData(cache_set[i : i + 64], "train", hist_len, cat_tokens)
+            s = predict(model, part, 256, workers, device)
+            rows = {"feed_id": np.repeat(part.feed_id, np.diff(part.m_off)), "item_id": part.item_id, "score": s}
+            parts.append(pl.DataFrame(rows))
+            logger.info(f"скоры train: {min(i + 64, len(cache_set))}/{len(cache_set)} файлов")
+        pl.concat(parts).write_parquet(out_dir / "train_scores.parquet")
 
 
 if __name__ == "__main__":
