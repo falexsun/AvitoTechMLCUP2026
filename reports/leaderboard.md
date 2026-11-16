@@ -7,3 +7,4 @@
 | 16.11.2026 | fa | catboost-baseline-01 | 0.3553 | 0.3460 | 59e2b6e | Бейзлайн организаторов как есть: YetiRank, 9 признаков (f1–f5, категория, dot/cos user·item), 474 дерева, early stop по NDCG@30. Public ниже val на 0.009 |
 | 16.11.2026 | fa | 20261116-1703_fa_catboost_history_v1 | 0.3654 | 0.3572 | 25cfeee | Бейзлайн + история v1 (58 признаков), 16 файлов train, CPU, lr 0.3, 129 деревьев. Public ниже val на 0.008 |
 | 17.11.2026 | fa | 20261116-1758_fa_catboost_history_v1_gpu | 0.3703 | 0.3601 | 2b0b00d | История v1, 256 файлов train (123 млн строк), GPU, lr 0.08, 3611 деревьев. Public ниже val на 0.010 |
+| 17.11.2026 | fa | blend_cb1703_nn3653_w06 | 0.3716 | 0.3623 | e1b73cc | Ансамбль: 0.6 × CatBoost v1 GPU + 0.4 × нейросеть (cross-attention на историю), z-нормировка в ленте. Public ниже val на 0.009 |
