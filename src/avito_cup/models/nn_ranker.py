@@ -46,7 +46,7 @@ class FeedData:
                 "history__item_id__embedding_idx",
             ]
         )
-        self.split = split
+        self.split = split  # компактные типы: на весь train (247 млн кандидатов) это ~10 ГБ вместо ~25
         self.feed_id = df["feed_id"].to_numpy()
         self.user = df["user_embedding"].list.to_array(EMB_DIM).to_numpy().astype(np.int8)
         m = df["item_id"].list.len().to_numpy()
@@ -60,15 +60,15 @@ class FeedData:
                 s = s.drop_nulls()  # пустые списки истории дают null-строку при explode
             return s.fill_null(fill).to_numpy().astype(dtype)
 
-        self.item_id = flat("item_id", np.int64)
-        self.c_idx = flat("item_id__embedding_idx", np.int64, -1)
-        self.c_cat = np.clip(flat("category_id", np.int64), 0, N_CATS - 1)
+        self.item_id = flat("item_id", np.int32)
+        self.c_idx = flat("item_id__embedding_idx", np.int32, -1)
+        self.c_cat = np.clip(flat("category_id", np.int16), 0, N_CATS - 1)
         self.c_f = np.stack([flat(c, np.float32) for c in F_COLS], 1)
-        self.target = flat("target", np.float32) if split != "test" else None
-        self.h_idx = flat("history__item_id__embedding_idx", np.int64, -1)
-        self.h_cat = np.clip(flat("history__category_id", np.int64), 0, N_CATS - 1)
-        self.h_type = np.clip(flat("history__event_type", np.int64), 0, N_TYPES - 1)
-        self.h_src = np.clip(flat("history__event_source", np.int64), 0, N_SOURCES - 1)
+        self.target = flat("target", np.int8) if split != "test" else None
+        self.h_idx = flat("history__item_id__embedding_idx", np.int32, -1)
+        self.h_cat = np.clip(flat("history__category_id", np.int16), 0, N_CATS - 1)
+        self.h_type = np.clip(flat("history__event_type", np.int8), 0, N_TYPES - 1)
+        self.h_src = np.clip(flat("history__event_source", np.int8), 0, N_SOURCES - 1)
 
     def __len__(self):
         return len(self.feed_id)
@@ -88,6 +88,7 @@ class FeedDataset(torch.utils.data.Dataset):
 def _gather(emb, idx: np.ndarray) -> np.ndarray:
     """Нормированные float32 векторы; -1 -> нулевой вектор. Уникальные индексы, отсортированные — быстрее для memmap."""
     out = np.zeros((len(idx), EMB_DIM), dtype=np.float32)
+    idx = idx.astype(np.int64)
     ok = idx >= 0
     if ok.any():
         uniq, inv = np.unique(idx[ok], return_inverse=True)
