@@ -31,14 +31,26 @@ def cached_files(version: str, split: str, n_files: int | None) -> list[Path]:
     return files
 
 
-def load_frame(version: str, split: str, features: list[str], n_files: int | None, max_pos_share: float | None):
+def load_frame(version: str, split: str, features: list[str], n_files: int | None, data_cfg: dict | None = None):
+    """data_cfg (только для train): max_pos_share — убрать ленты с долей позитивов выше порога;
+    last_days — оставить ленты за последние N дней train (каждый файл train покрывает весь период)."""
+    data_cfg = data_cfg or {}
     cols = ["feed_id", "item_id", *features] + (["target"] if split != "test" else [])
-    df = pl.read_parquet(cached_files(version, split, n_files), columns=cols)
-    if max_pos_share is not None and split == "train":
-        share = pl.col("target").mean().over("feed_id")
+    if data_cfg.get("last_days"):
+        cols.append("timestamp")
+    df = pl.read_parquet(cached_files(version, split, n_files), columns=list(dict.fromkeys(cols)))
+    if data_cfg.get("last_days"):
+        cutoff = df["timestamp"].max() - int(data_cfg["last_days"] * 86400)
         before = df["feed_id"].n_unique()
-        df = df.filter(share <= max_pos_share)
-        logger.info(f"train: убрано {before - df['feed_id'].n_unique():,} лент с долей позитивов > {max_pos_share}")
+        df = df.filter(pl.col("timestamp") >= cutoff)
+        if "timestamp" not in features:
+            df = df.drop("timestamp")
+        logger.info(f"train: последние {data_cfg['last_days']} дн. — убрано {before - df['feed_id'].n_unique():,} лент")
+    if data_cfg.get("max_pos_share") is not None:
+        thr = data_cfg["max_pos_share"]
+        before = df["feed_id"].n_unique()
+        df = df.filter(pl.col("target").mean().over("feed_id") <= thr)
+        logger.info(f"train: убрано {before - df['feed_id'].n_unique():,} лент с долей позитивов > {thr}")
     # CatBoost требует, чтобы строки одной группы шли подряд — в кэше это так, проверяем.
     fid = df["feed_id"].to_numpy()
     if (np.diff(fid) != 0).sum() + 1 != df["feed_id"].n_unique():
@@ -69,8 +81,8 @@ def main(config_path: Path, predict: bool, notes: str):
     version = cfg["data"]["version"]
 
     cats = cfg.get("cat_features", CAT_FEATURES)
-    train = load_frame(version, "train", features, cfg["data"]["train_files"], cfg["data"].get("max_pos_share"))
-    val = load_frame(version, "val", features, None, None)
+    train = load_frame(version, "train", features, cfg["data"]["train_files"], cfg["data"])
+    val = load_frame(version, "val", features, None)
     train_feeds = train["feed_id"].n_unique()
     logger.info(f"train rows={len(train):,} feeds={train_feeds:,}; val rows={len(val):,}")
 
@@ -95,7 +107,7 @@ def main(config_path: Path, predict: bool, notes: str):
     log_experiment(name, cfg, metrics, notes)
 
     if predict:
-        test = load_frame(version, "test", features, None, None)
+        test = load_frame(version, "test", features, None)
         sub = test.select("feed_id", "item_id").with_columns(
             pl.Series("score", model.predict(to_pool(test, features, cats)))
         )

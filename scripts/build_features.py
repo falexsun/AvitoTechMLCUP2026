@@ -42,7 +42,7 @@ VERSION = "v1"
 
 
 def pick_files(files: list[Path], n_files: int | None) -> list[Path]:
-    """n файлов, равномерно разнесённых по списку (train упорядочен по времени — берём весь период)."""
+    """n файлов, равномерно разнесённых по списку (каждый файл train покрывает весь период — порядок не важен)."""
     if not n_files or n_files >= len(files):
         return files
     return [files[i] for i in np.linspace(0, len(files) - 1, n_files).round().astype(int)]
