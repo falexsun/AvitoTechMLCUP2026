@@ -46,11 +46,15 @@ def load_frame(version: str, split: str, features: list[str], n_files: int | Non
     return df
 
 
-def to_pool(df: pl.DataFrame, features: list[str]) -> Pool:
+def to_pool(df: pl.DataFrame, features: list[str], cat_features: list[str] = CAT_FEATURES) -> Pool:
+    """cat_features=[] — все признаки числовые: идём через numpy float32 без pandas (вдвое меньше памяти)."""
     label = df["target"].to_numpy() if "target" in df.columns else None
-    cats = [c for c in CAT_FEATURES if c in features]
-    data = df.select(features).with_columns(pl.col(cats).cast(pl.Int32)).to_pandas()
-    return Pool(data, label=label, group_id=df["feed_id"].to_numpy(), cat_features=cats)
+    cats = [c for c in cat_features if c in features]
+    if cats:
+        data = df.select(features).with_columns(pl.col(cats).cast(pl.Int32)).to_pandas()
+    else:
+        data = np.ascontiguousarray(df.select(pl.col(features).cast(pl.Float32)).to_numpy())
+    return Pool(data, label=label, group_id=df["feed_id"].to_numpy(), cat_features=cats or None, feature_names=features)
 
 
 @click.command()
@@ -64,17 +68,22 @@ def main(config_path: Path, predict: bool, notes: str):
     features = cfg["features"]
     version = cfg["data"]["version"]
 
+    cats = cfg.get("cat_features", CAT_FEATURES)
     train = load_frame(version, "train", features, cfg["data"]["train_files"], cfg["data"].get("max_pos_share"))
     val = load_frame(version, "val", features, None, None)
-    logger.info(f"train rows={len(train):,} feeds={train['feed_id'].n_unique():,}; val rows={len(val):,}")
+    train_feeds = train["feed_id"].n_unique()
+    logger.info(f"train rows={len(train):,} feeds={train_feeds:,}; val rows={len(val):,}")
 
     model = CatBoostRanker(random_seed=cfg["seed"], **cfg["model"])
-    val_pool = to_pool(val, features)
-    model.fit(to_pool(train, features), eval_set=val_pool, use_best_model=True)
+    val_pool = to_pool(val, features, cats)
+    train_pool = to_pool(train, features, cats)
+    del train  # исходный кадр больше не нужен — освобождаем память до обучения
+    model.fit(train_pool, eval_set=val_pool, use_best_model=True)
+    del train_pool
 
     metrics = evaluate(val.with_columns(pl.Series("score", model.predict(val_pool))))
     metrics["trees"] = model.tree_count_
-    metrics["train_feeds"] = train["feed_id"].n_unique()
+    metrics["train_feeds"] = train_feeds
     logger.info(f"val: {metrics}")
 
     out_dir = MODELS_DIR / name
@@ -87,7 +96,9 @@ def main(config_path: Path, predict: bool, notes: str):
 
     if predict:
         test = load_frame(version, "test", features, None, None)
-        sub = test.select("feed_id", "item_id").with_columns(pl.Series("score", model.predict(to_pool(test, features))))
+        sub = test.select("feed_id", "item_id").with_columns(
+            pl.Series("score", model.predict(to_pool(test, features, cats)))
+        )
         path = save_submission(sub, SUBMISSIONS_DIR / f"{name}.parquet")
         logger.info(f"submission -> {path}")
 
