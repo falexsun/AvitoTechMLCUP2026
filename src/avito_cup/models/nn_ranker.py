@@ -1,8 +1,8 @@
 """Нейросетевой ранкер: кандидаты смотрят на историю пользователя через cross-attention.
 
-Одна лента = один элемент датасета. Лосс — listwise softmax по кандидатам ленты.
+Одна лента = один элемент датасета. Лоссы: listwise softmax (по умолчанию), softmax + BCE, LambdaRank (ΔNDCG).
 Эмбеддинги объявлений читаются из memmap своего сплита в collate (int8 -> float, нормировка).
-История обрезается до HIST_LEN самых свежих событий (позиция 0 — самое свежее).
+История обрезается до hist_len самых свежих событий (позиция 0 — самое свежее; по умолчанию HIST_LEN).
 """
 
 import numpy as np
@@ -23,7 +23,7 @@ F_COLS = ["f1", "f2", "f3", "f4", "f5"]
 class FeedData:
     """Плоские numpy-массивы лент одного сплита + смещения; компактно в памяти и быстро режется на ленты."""
 
-    def __init__(self, files, split: str):
+    def __init__(self, files, split: str, hist_len: int = HIST_LEN):
         cols = [
             "feed_id",
             "user_embedding",
@@ -38,7 +38,7 @@ class FeedData:
         ]
         df = pl.read_parquet(files, columns=cols + (["target"] if split != "test" else []))
         df = df.with_columns(
-            pl.col(c).list.head(HIST_LEN)
+            pl.col(c).list.head(hist_len)
             for c in [
                 "history__category_id",
                 "history__event_type",
@@ -166,14 +166,15 @@ class Block(nn.Module):
 
 
 class HistoryRanker(nn.Module):
-    def __init__(self, dim: int = 128, heads: int = 4, layers: int = 2, dropout: float = 0.1):
+    def __init__(self, dim: int = 128, heads: int = 4, layers: int = 2, dropout: float = 0.1, hist_len: int = HIST_LEN):
         super().__init__()
+        self.hist_len = hist_len
         self.item_proj = nn.Linear(EMB_DIM, dim)
         self.cat = nn.Embedding(N_CATS, dim)
         self.c_extra = nn.Linear(len(F_COLS) + 1 + 4, dim)  # f1..f5, missing, 4 «ручных» сходства
         self.h_type = nn.Embedding(N_TYPES, dim)
         self.h_src = nn.Embedding(N_SOURCES, dim)
-        self.h_pos = nn.Embedding(HIST_LEN, dim)
+        self.h_pos = nn.Embedding(hist_len, dim)
         self.user_proj = nn.Linear(EMB_DIM, dim)
         self.h_norm = nn.LayerNorm(dim)
         self.blocks = nn.ModuleList(Block(dim, heads, dropout) for _ in range(layers))
@@ -193,7 +194,7 @@ class HistoryRanker(nn.Module):
         extra = torch.cat([b["c_f"], b["c_miss"][..., None], torch.stack([s_user, s_max, s_mean, s_r20], -1)], -1)
 
         x = self.item_proj(c_emb) + self.cat(b["c_cat"]) + self.c_extra(extra)
-        pos = torch.arange(h_emb.shape[1], device=h_emb.device).clamp_max(HIST_LEN - 1)
+        pos = torch.arange(h_emb.shape[1], device=h_emb.device).clamp_max(self.hist_len - 1)
         hist = self.item_proj(h_emb) + self.cat(b["h_cat"]) + self.h_type(b["h_type"]) + self.h_src(b["h_src"])
         hist = hist + self.h_pos(pos)[None]
         user = self.user_proj(b["user"])[:, None, :]
@@ -216,3 +217,34 @@ def listwise_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor
     per_feed = -(logp * pos).sum(1) / n_pos.clamp_min(1)
     has = n_pos > 0
     return per_feed[has].mean() if has.any() else scores.sum() * 0
+
+
+def softmax_bce_loss(scores, target, mask, bce_weight: float = 0.3):
+    """Listwise softmax + поточечный BCE (калибровка «насколько вообще кликабельно» поверх порядка)."""
+    bce = F.binary_cross_entropy_with_logits(scores.float()[mask], target[mask])
+    return listwise_loss(scores, target, mask) + bce_weight * bce
+
+
+def lambda_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """LambdaRank (Burges 2010; LambdaLoss, Wang et al. 2018): логистический парный лосс с весом |ΔNDCG| пары.
+
+    NDCG — по всему списку, как на лидерборде. Пары: позитив × негатив одной ленты.
+    """
+    s = scores.float().masked_fill(~mask, -1e4)
+    t = target * mask
+    ranks = torch.empty_like(s)
+    order = s.detach().argsort(dim=1, descending=True)
+    ranks.scatter_(1, order, torch.arange(s.shape[1], device=s.device, dtype=s.dtype).expand_as(s))
+    disc = 1.0 / torch.log2(ranks + 2.0)
+    ideal = torch.sort(t, dim=1, descending=True).values
+    idcg = (ideal / torch.log2(torch.arange(s.shape[1], device=s.device, dtype=s.dtype) + 2.0)).sum(1)
+    has = idcg > 0
+    s, t, disc, mask, idcg = s[has], t[has], disc[has], mask[has], idcg[has]
+    pair = (t[:, :, None] > t[:, None, :]) & mask[:, :, None] & mask[:, None, :]
+    delta = (disc[:, :, None] - disc[:, None, :]).abs() / idcg[:, None, None]
+    diff = s[:, :, None] - s[:, None, :]
+    loss = (F.softplus(-diff) * delta * pair).sum((1, 2))
+    return loss.mean() if len(loss) else scores.sum() * 0
+
+
+LOSSES = {"softmax": listwise_loss, "softmax_bce": softmax_bce_loss, "lambda": lambda_loss}

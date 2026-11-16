@@ -17,7 +17,7 @@ from loguru import logger
 
 from avito_cup.data import impression_files
 from avito_cup.metrics import evaluate
-from avito_cup.models.nn_ranker import Collate, FeedData, FeedDataset, HistoryRanker, listwise_loss
+from avito_cup.models.nn_ranker import HIST_LEN, LOSSES, Collate, FeedData, FeedDataset, HistoryRanker
 from avito_cup.paths import MODELS_DIR, SUBMISSIONS_DIR
 from avito_cup.submission import save_submission
 from avito_cup.utils import log_experiment, run_name, seed_everything
@@ -73,14 +73,15 @@ def rescore_model(model_dir: str, workers: int) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(out_dir / "model.pt", weights_only=True)
     c = ckpt["cfg"]
-    model = HistoryRanker(dim=c["dim"], layers=c["layers"], dropout=c["dropout"]).to(device)
+    hl = c.get("hist_len", HIST_LEN)
+    model = HistoryRanker(dim=c["dim"], layers=c["layers"], dropout=c["dropout"], hist_len=hl).to(device)
     model.load_state_dict(ckpt["model"])
-    val = FeedData(impression_files("val"), "val")
+    val = FeedData(impression_files("val"), "val", hl)
     m, s = val_metrics(model, val, 256, workers, device)
     logger.info(f"{out_dir.name}: val ndcg {m['ndcg']:.4f}")
     rows = {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "val_scores.parquet")
-    test = FeedData(impression_files("test"), "test")
+    test = FeedData(impression_files("test"), "test", hl)
     s = predict(model, test, 256, workers, device)
     rows = {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "test_scores.parquet")
@@ -106,6 +107,8 @@ def rescore_model(model_dir: str, workers: int) -> None:
 @click.option(
     "--rescore", type=click.Path(exists=True), default=None, help="Папка модели: только пересчитать скоры val/test."
 )
+@click.option("--hist-len", type=int, default=HIST_LEN)
+@click.option("--loss", "loss_name", type=click.Choice(list(LOSSES)), default="softmax")
 def main(
     name,
     train_files,
@@ -121,6 +124,8 @@ def main(
     do_predict,
     notes,
     rescore,
+    hist_len,
+    loss_name,
 ):
     if rescore:
         return rescore_model(rescore, workers)
@@ -130,14 +135,26 @@ def main(
     run = run_name(name)
     out_dir = MODELS_DIR / run
     out_dir.mkdir(parents=True)
-    cfg = dict(train_files=train_files, epochs=epochs, batch=batch, lr=lr, dim=dim, layers=layers, dropout=dropout)
+    cfg = dict(
+        train_files=train_files,
+        epochs=epochs,
+        batch=batch,
+        lr=lr,
+        dim=dim,
+        layers=layers,
+        dropout=dropout,
+        hist_len=hist_len,
+        loss=loss_name,
+        seed=seed,
+    )
 
     t = time.time()
-    train = FeedData(pick(impression_files("train"), train_files), "train")
-    val = FeedData(impression_files("val"), "val")
+    train = FeedData(pick(impression_files("train"), train_files), "train", hist_len)
+    val = FeedData(impression_files("val"), "val", hist_len)
     logger.info(f"данные: train {len(train):,} лент, val {len(val):,} лент, {time.time() - t:.0f} с")
 
-    model = HistoryRanker(dim=dim, layers=layers, dropout=dropout).to(device)
+    model = HistoryRanker(dim=dim, layers=layers, dropout=dropout, hist_len=hist_len).to(device)
+    loss_fn = LOSSES[loss_name]
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     dl = loader(train, batch, workers, shuffle=True)
@@ -154,7 +171,7 @@ def main(
             b = to_device(b, device)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 scores = model(b)
-            loss = listwise_loss(scores, b["target"], b["c_mask"])
+            loss = loss_fn(scores, b["target"], b["c_mask"])
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -183,7 +200,7 @@ def main(
     if do_predict:
         model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
         del train
-        test = FeedData(impression_files("test"), "test")
+        test = FeedData(impression_files("test"), "test", hist_len)
         s = predict(model, test, 256, workers, device)
         sub = pl.DataFrame(
             {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
