@@ -1,41 +1,56 @@
-"""Шаблон эксперимента: конфиг -> признаки -> CatBoostRanker -> NDCG на val -> журнал -> (опц.) сабмит.
+"""Эксперимент: кэш признаков -> CatBoostRanker -> NDCG на val -> журнал -> (опц.) сабмит.
 
-uv run python scripts/train_catboost.py --config configs/catboost_baseline.yaml
-uv run python scripts/train_catboost.py --config configs/catboost_baseline.yaml --predict
+Сначала соберите кэш признаков (scripts/build_features.py) для нужных сплитов.
+
+uv run python scripts/train_catboost.py --config configs/catboost_history_v1.yaml
+uv run python scripts/train_catboost.py --config configs/catboost_history_v1.yaml --predict
 """
 
 from pathlib import Path
 
 import click
+import numpy as np
 import polars as pl
 from catboost import CatBoostRanker, Pool
 from loguru import logger
 
-from avito_cup.data import CANDIDATE_COLUMNS, explode_candidates, load_item_embeddings, scan_impressions
-from avito_cup.features.embeddings import user_item_similarity
 from avito_cup.metrics import evaluate
-from avito_cup.paths import MODELS_DIR, SUBMISSIONS_DIR
+from avito_cup.paths import CACHE_DIR, MODELS_DIR, SUBMISSIONS_DIR
 from avito_cup.submission import save_submission
 from avito_cup.utils import load_config, log_experiment, run_name, seed_everything
 
 CAT_FEATURES = ["category_id"]
 
 
-def build_frame(split: str, n_files: int | None) -> pl.DataFrame:
-    lf = scan_impressions(split, n_files)
-    cols = ["feed_id", "user_id", "timestamp", "user_embedding", *CANDIDATE_COLUMNS]
-    if "target" in lf.collect_schema():
-        cols.append("target")
-    feeds = lf.select(cols).collect()
-    sims = user_item_similarity(feeds, load_item_embeddings(split))
-    rows = explode_candidates(feeds.drop("user_embedding")).collect()
-    return pl.concat([rows, sims], how="horizontal")  # explode сохраняет ленты непрерывными — нужно для group_id
+def cached_files(version: str, split: str, n_files: int | None) -> list[Path]:
+    files = sorted((CACHE_DIR / version / split).glob("*.parquet"))
+    if not files:
+        raise FileNotFoundError(f"Нет кэша {CACHE_DIR / version / split}: запустите scripts/build_features.py")
+    if n_files and n_files < len(files):
+        files = [files[i] for i in np.linspace(0, len(files) - 1, n_files).round().astype(int)]
+    return files
+
+
+def load_frame(version: str, split: str, features: list[str], n_files: int | None, max_pos_share: float | None):
+    cols = ["feed_id", "item_id", *features] + (["target"] if split != "test" else [])
+    df = pl.read_parquet(cached_files(version, split, n_files), columns=cols)
+    if max_pos_share is not None and split == "train":
+        share = pl.col("target").mean().over("feed_id")
+        before = df["feed_id"].n_unique()
+        df = df.filter(share <= max_pos_share)
+        logger.info(f"train: убрано {before - df['feed_id'].n_unique():,} лент с долей позитивов > {max_pos_share}")
+    # CatBoost требует, чтобы строки одной группы шли подряд — в кэше это так, проверяем.
+    fid = df["feed_id"].to_numpy()
+    if (np.diff(fid) != 0).sum() + 1 != df["feed_id"].n_unique():
+        raise ValueError(f"{split}: строки лент идут не подряд")
+    return df
 
 
 def to_pool(df: pl.DataFrame, features: list[str]) -> Pool:
     label = df["target"].to_numpy() if "target" in df.columns else None
     cats = [c for c in CAT_FEATURES if c in features]
-    return Pool(df.select(features).to_pandas(), label=label, group_id=df["feed_id"].to_numpy(), cat_features=cats)
+    data = df.select(features).with_columns(pl.col(cats).cast(pl.Int32)).to_pandas()
+    return Pool(data, label=label, group_id=df["feed_id"].to_numpy(), cat_features=cats)
 
 
 @click.command()
@@ -47,25 +62,31 @@ def main(config_path: Path, predict: bool, notes: str):
     seed_everything(cfg["seed"])
     name = run_name(cfg["name"])
     features = cfg["features"]
+    version = cfg["data"]["version"]
 
-    train = build_frame("train", cfg["data"]["train_files"])
-    val = build_frame("val", cfg["data"]["val_files"])
+    train = load_frame(version, "train", features, cfg["data"]["train_files"], cfg["data"].get("max_pos_share"))
+    val = load_frame(version, "val", features, None, None)
     logger.info(f"train rows={len(train):,} feeds={train['feed_id'].n_unique():,}; val rows={len(val):,}")
 
     model = CatBoostRanker(random_seed=cfg["seed"], **cfg["model"])
-    model.fit(to_pool(train, features), eval_set=to_pool(val, features), use_best_model=True)
+    val_pool = to_pool(val, features)
+    model.fit(to_pool(train, features), eval_set=val_pool, use_best_model=True)
 
-    val_scores = model.predict(to_pool(val, features))
-    metrics = evaluate(val.with_columns(pl.Series("score", val_scores)))
+    metrics = evaluate(val.with_columns(pl.Series("score", model.predict(val_pool))))
+    metrics["trees"] = model.tree_count_
+    metrics["train_feeds"] = train["feed_id"].n_unique()
     logger.info(f"val: {metrics}")
 
     out_dir = MODELS_DIR / name
     out_dir.mkdir(parents=True)
     model.save_model(str(out_dir / "model.cbm"))
+    importance = model.get_feature_importance(val_pool, type="LossFunctionChange", prettified=True)
+    importance.to_csv(out_dir / "importance.csv", index=False)
+    logger.info(f"importance (top 15):\n{importance.head(15).to_string(index=False)}")
     log_experiment(name, cfg, metrics, notes)
 
     if predict:
-        test = build_frame("test", None)
+        test = load_frame(version, "test", features, None, None)
         sub = test.select("feed_id", "item_id").with_columns(pl.Series("score", model.predict(to_pool(test, features))))
         path = save_submission(sub, SUBMISSIONS_DIR / f"{name}.parquet")
         logger.info(f"submission -> {path}")

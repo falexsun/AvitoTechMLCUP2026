@@ -1,0 +1,80 @@
+# Бейзлайн + признаки по истории v1 (src/avito_cup/features/history.py).
+name: catboost_history_v1
+seed: 666
+
+data:
+  version: v1          # data/processed/v1 — scripts/build_features.py
+  train_files: 16       # из 512, равномерно по времени; null = все
+  max_pos_share: null   # например 0.5 — выкинуть train-ленты с долей позитивов выше
+
+features:
+  - f1
+  - f2
+  - f3
+  - f4
+  - f5
+  - category_id
+  - emb_dot
+  - emb_cosine
+  - emb_missing
+  - h_cos_max
+  - h_cos_mean
+  - h_cos_top5
+  - h_cos_wmean
+  - h_cos_max_r5
+  - h_cos_max_r20
+  - h_cos_max_r50
+  - h_cos_mean_r5
+  - h_cos_mean_r20
+  - h_cos_mean_r50
+  - h_cos_max_view
+  - h_cos_max_act
+  - h_cos_mean_act
+  - h_cos_max_t2
+  - h_cos_max_t3
+  - h_cos_max_t4
+  - h_argmax_pos
+  - h_prof_cos
+  - h_prof_act_cos
+  - h_prof_r20_cos
+  - h_n_sim75
+  - h_n_sim90
+  - h_cat_cnt
+  - h_cat_share
+  - h_cat_cnt_act
+  - h_cat_share_act
+  - h_cat_cnt_r20
+  - h_cat_first_pos
+  - M
+  - H
+  - H_emb
+  - h_act_share
+  - h_n_cats
+  - feed_cat_share
+  - ue_zero
+  - emb_cosine_rank
+  - emb_cosine_dmean
+  - h_cos_max_rank
+  - h_cos_max_dmean
+  - h_cos_wmean_rank
+  - h_cos_wmean_dmean
+  - h_cos_mean_r20_rank
+  - h_cos_mean_r20_dmean
+  - h_prof_cos_rank
+  - h_prof_cos_dmean
+  - h_cat_share_rank
+  - h_cat_share_dmean
+  - f1_rank
+  - f1_dmean
+
+model:
+  loss_function: YetiRank
+  eval_metric: "NDCG:type=Base"   # полный NDCG — как на лидерборде (не @30)
+  learning_rate: 0.3
+  iterations: 1500
+  l2_leaf_reg: 5
+  task_type: CPU
+  thread_count: 12
+  early_stopping_rounds: 50
+  metric_period: 25
+  verbose: 100
