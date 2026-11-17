@@ -1,4 +1,4 @@
-# Всё вместе: v2 + covis + catstate + stacking, 160 файлов, lr 0.08, сабмит
+# Всё вместе на базе v1 (ночью v1 + covis = 0.3726 > v2 + covis = 0.3709): v1 + covis + catstate + stacking, 160 файлов, lr 0.08
 cat_features: []
 data:
   train_files: 160
@@ -66,31 +66,6 @@ features:
 - h_cat_share_dmean
 - f1_rank
 - f1_dmean
-- hc_cos_max
-- hc_cos_mean
-- hc_cos_max_r20
-- hc_cos_max_act
-- hc_argmax_pos
-- it_ctr
-- it_posn
-- it_shows_log
-- it_split_freq
-- f2_rank
-- f2_dmean
-- f3_rank
-- f3_dmean
-- f4_rank
-- f4_dmean
-- f5_rank
-- f5_dmean
-- hc_cos_max_rank
-- hc_cos_max_dmean
-- it_ctr_rank
-- it_ctr_dmean
-- it_posn_rank
-- it_posn_dmean
-- it_split_freq_rank
-- it_split_freq_dmean
 - cv_sum
 - cv_wsum
 - cv_max
