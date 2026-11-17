@@ -1,0 +1,97 @@
+# CatBoost: v1 + covis + catstate + stacking от гибрида (обучен на другой половине train), 160 файлов
+cat_features: []
+data:
+  train_files: 160
+  version: v2
+  extra:
+  - covis/w5_q64
+  - catstate
+  - nn_stack_hyb
+features:
+- f1
+- f2
+- f3
+- f4
+- f5
+- category_id
+- emb_dot
+- emb_cosine
+- emb_missing
+- h_cos_max
+- h_cos_mean
+- h_cos_top5
+- h_cos_wmean
+- h_cos_max_r5
+- h_cos_max_r20
+- h_cos_max_r50
+- h_cos_mean_r5
+- h_cos_mean_r20
+- h_cos_mean_r50
+- h_cos_max_view
+- h_cos_max_act
+- h_cos_mean_act
+- h_cos_max_t2
+- h_cos_max_t3
+- h_cos_max_t4
+- h_argmax_pos
+- h_prof_cos
+- h_prof_act_cos
+- h_prof_r20_cos
+- h_n_sim75
+- h_n_sim90
+- h_cat_cnt
+- h_cat_share
+- h_cat_cnt_act
+- h_cat_share_act
+- h_cat_cnt_r20
+- h_cat_first_pos
+- M
+- H
+- H_emb
+- h_act_share
+- h_n_cats
+- feed_cat_share
+- ue_zero
+- emb_cosine_rank
+- emb_cosine_dmean
+- h_cos_max_rank
+- h_cos_max_dmean
+- h_cos_wmean_rank
+- h_cos_wmean_dmean
+- h_cos_mean_r20_rank
+- h_cos_mean_r20_dmean
+- h_prof_cos_rank
+- h_prof_cos_dmean
+- h_cat_share_rank
+- h_cat_share_dmean
+- f1_rank
+- f1_dmean
+- cv_sum
+- cv_wsum
+- cv_max
+- cv_n
+- cv_norm
+- cv_pop_log
+- cv_wsum_rank
+- cv_norm_rank
+- cs_last_act_pos
+- cs_n_after_act
+- cs_views_after_act
+- cs_closed
+- cs_n_recent10
+- nn_rank
+- nn_z
+model:
+  devices: '0'
+  early_stopping_rounds: 200
+  eval_metric: NDCG:type=Base
+  gpu_ram_part: 0.45
+  iterations: 6000
+  l2_leaf_reg: 5
+  learning_rate: 0.08
+  loss_function: YetiRank
+  task_type: GPU
+  thread_count: 12
+  verbose: 100
+name: cb_all_hyb_160
+seed: 666
