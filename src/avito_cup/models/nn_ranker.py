@@ -5,6 +5,8 @@
 История обрезается до hist_len самых свежих событий (позиция 0 — самое свежее; по умолчанию HIST_LEN).
 """
 
+from pathlib import Path
+
 import numpy as np
 import polars as pl
 import torch
@@ -12,10 +14,20 @@ import torch.nn.functional as F
 from torch import nn
 
 from avito_cup.data import EMB_DIM, load_item_embeddings
+from avito_cup.features.history import FEATURES as HIST_FEATURES
+from avito_cup.features.history import RELATIVE_BASE
 from avito_cup.paths import CACHE_DIR
 
 HIST_LEN = 128
 COVIS_NN = ["cv_wsum", "cv_norm", "cv_max", "cv_n", "cv_pop_log"]  # признаки co-visitation на вход
+# табличные признаки v1 для гибридной модели (f1..f5 уже идут отдельно, category_id — через эмбеддинг)
+TAB_FEATURES = [
+    "emb_dot",
+    "emb_cosine",
+    "emb_missing",
+    *HIST_FEATURES,
+    *[f"{c}_{s}" for c in RELATIVE_BASE for s in ("rank", "dmean")],
+]
 CAT_TOKENS = 16  # сколько категорий истории (самых частых) превращаем в токены-агрегаты
 N_CATS = 64  # category_id < 64 во всех сплитах
 N_TYPES = 16
@@ -26,7 +38,16 @@ F_COLS = ["f1", "f2", "f3", "f4", "f5"]
 class FeedData:
     """Плоские numpy-массивы лент одного сплита + смещения; компактно в памяти и быстро режется на ленты."""
 
-    def __init__(self, files, split: str, hist_len: int = HIST_LEN, cat_tokens: bool = False, covis: str | None = None):
+    def __init__(
+        self,
+        files,
+        split: str,
+        hist_len: int = HIST_LEN,
+        cat_tokens: bool = False,
+        covis: str | None = None,
+        tab: str | None = None,
+        tab_stats: dict | None = None,
+    ):
         cols = [
             "feed_id",
             "user_embedding",
@@ -71,11 +92,46 @@ class FeedData:
         self.c_cat = np.clip(flat("category_id", np.int16), 0, N_CATS - 1)
         self.c_f = np.stack([flat(c, np.float32) for c in F_COLS], 1)
         self.c_cv = self._load_covis(covis, split) if covis else None
+        self.tab_stats = tab_stats
+        self.c_tab = self._load_tab(tab, split, files) if tab else None
+        self.soft = None  # мягкие цели учителя (дистилляция), см. set_soft_targets
         self.target = flat("target", np.int8) if split != "test" else None
         self.h_idx = flat("history__item_id__embedding_idx", np.int32, -1)
         self.h_cat = np.clip(flat("history__category_id", np.int16), 0, N_CATS - 1)
         self.h_type = np.clip(flat("history__event_type", np.int8), 0, N_TYPES - 1)
         self.h_src = np.clip(flat("history__event_source", np.int8), 0, N_SOURCES - 1)
+
+    def _load_tab(self, version: str, split: str, files) -> np.ndarray:
+        """Табличные признаки кандидатов из кэша CatBoost (тот же порядок строк), стандартизованные, float16.
+
+        Статистики стандартизации считаются на train (первая загрузка) и передаются в val/test через tab_stats.
+        """
+        parts = []
+        off = 0
+        for f in files:
+            t = pl.read_parquet(CACHE_DIR / version / split / Path(f).name, columns=["item_id", *TAB_FEATURES])
+            n = len(t)
+            if not np.array_equal(t["item_id"].to_numpy(), self.item_id[off : off + n]):
+                raise ValueError(f"{f}: порядок кандидатов в кэше {version} не совпадает с сырыми данными")
+            off += n
+            parts.append(t.drop("item_id").fill_nan(None).to_numpy().astype(np.float32))
+        x = np.concatenate(parts)
+        if self.tab_stats is None:
+            sample = x[:: max(1, len(x) // 2_000_000)]
+            self.tab_stats = {"mean": np.nanmean(sample, 0).tolist(), "std": (np.nanstd(sample, 0) + 1e-6).tolist()}
+        x = (x - np.array(self.tab_stats["mean"], np.float32)) / np.array(self.tab_stats["std"], np.float32)
+        return np.nan_to_num(np.clip(x, -5, 5), nan=0.0).astype(np.float16)
+
+    def set_soft_targets(self, path) -> None:
+        """Скоры учителя (feed_id, item_id, score) -> мягкие цели для кандидатов этого сплита."""
+        keys = pl.DataFrame({"feed_id": np.repeat(self.feed_id, np.diff(self.m_off)), "item_id": self.item_id})
+        t = pl.read_parquet(path).select(
+            pl.col("feed_id").cast(keys["feed_id"].dtype), pl.col("item_id").cast(keys["item_id"].dtype), "score"
+        )
+        soft = keys.join(t.unique(["feed_id", "item_id"]), on=["feed_id", "item_id"], how="left")["score"]
+        if soft.null_count():
+            raise ValueError(f"нет скоров учителя для {soft.null_count():,} кандидатов")
+        self.soft = soft.to_numpy().astype(np.float32)
 
     def _load_covis(self, name: str, split: str) -> np.ndarray:
         """Признаки co-visitation кандидатов (log1p), в порядке кандидатов лент; нет связи — 0."""
@@ -184,6 +240,11 @@ class Collate:
                 if d.c_cv is not None
                 else {}
             ),
+            **(
+                {"c_tab": pad((b, mm, len(TAB_FEATURES)), d.c_tab[c_rows], c_b, c_p, np.float32)}
+                if d.c_tab is not None
+                else {}
+            ),
             "c_mask": pad((b, mm), True, c_b, c_p, bool, False),
             "h_emb": pad((b, hm, EMB_DIM), _gather(self.emb, d.h_idx[h_rows]), h_b, h_p, np.float32),
             "h_cat": pad((b, hm), d.h_cat[h_rows], h_b, h_p, np.int64),
@@ -195,6 +256,8 @@ class Collate:
         }
         u = batch["user"]
         batch["user"] = u / u.norm(dim=1, keepdim=True).clamp_min(1e-6)
+        if d.soft is not None:
+            batch["soft"] = pad((b, mm), d.soft[c_rows], c_b, c_p, np.float32)
         if d.target is not None:
             batch["target"] = pad((b, mm), d.target[c_rows], c_b, c_p, np.float32)
         if d.cat_tokens:
@@ -239,6 +302,7 @@ class HistoryRanker(nn.Module):
         hist_len: int = HIST_LEN,
         cat_tokens: bool = False,
         covis: bool = False,
+        tab: bool = False,
     ):
         super().__init__()
         self.hist_len = hist_len
@@ -249,6 +313,8 @@ class HistoryRanker(nn.Module):
         self.cat = nn.Embedding(N_CATS, dim)
         # f1..f5, missing, 4 «ручных» сходства (+ признаки co-visitation)
         self.c_extra = nn.Linear(len(F_COLS) + 1 + 4 + (len(COVIS_NN) if covis else 0), dim)
+        if tab:  # гибрид: все табличные признаки CatBoost через небольшой MLP
+            self.tab = nn.Sequential(nn.Linear(len(TAB_FEATURES), dim), nn.GELU(), nn.Linear(dim, dim))
         self.h_type = nn.Embedding(N_TYPES, dim)
         self.h_src = nn.Embedding(N_SOURCES, dim)
         self.h_pos = nn.Embedding(hist_len, dim)
@@ -274,6 +340,8 @@ class HistoryRanker(nn.Module):
         extra = torch.cat(parts, -1)
 
         x = self.item_proj(c_emb) + self.cat(b["c_cat"]) + self.c_extra(extra)
+        if "c_tab" in b:
+            x = x + self.tab(b["c_tab"])
         pos = torch.arange(h_emb.shape[1], device=h_emb.device).clamp_max(self.hist_len - 1)
         hist = self.item_proj(h_emb) + self.cat(b["h_cat"]) + self.h_type(b["h_type"]) + self.h_src(b["h_src"])
         hist = hist + self.h_pos(pos)[None]
@@ -291,6 +359,13 @@ class HistoryRanker(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             out = self.head(x.float()).squeeze(-1)
         return out.masked_fill(c_pad, -1e4)
+
+
+def distill_loss(scores: torch.Tensor, soft: torch.Tensor, mask: torch.Tensor, temp: float = 1.0) -> torch.Tensor:
+    """KL между распределениями порядка учителя и студента внутри ленты (listwise-дистилляция)."""
+    t = F.softmax((soft / temp).masked_fill(~mask, -1e4), dim=1)
+    logp = F.log_softmax((scores.float() / temp).masked_fill(~mask, -1e4), dim=1)
+    return -(t * logp * mask).sum(1).mean()
 
 
 def listwise_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:

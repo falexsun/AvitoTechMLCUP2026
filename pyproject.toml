@@ -21,6 +21,9 @@ dependencies = [
 
 [project.optional-dependencies]
 lgbm = ["lightgbm>=4.5"]
+i2v = [
+    "gensim==4.3.3",
+]
 
 [dependency-groups]
 dev = [
