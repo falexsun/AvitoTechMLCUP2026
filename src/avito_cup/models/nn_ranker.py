@@ -104,23 +104,35 @@ class FeedData:
     def _load_tab(self, version: str, split: str, files) -> np.ndarray:
         """Табличные признаки кандидатов из кэша CatBoost (тот же порядок строк), стандартизованные, float16.
 
-        Статистики стандартизации считаются на train (первая загрузка) и передаются в val/test через tab_stats.
+        Пишем сразу в заранее выделенный float16-массив по файлу: весь train во float32 занял бы ~52 ГБ, плюс копии.
+        Статистики стандартизации считаются на train (по первым файлам) и передаются в val/test через tab_stats.
         """
-        parts = []
+
+        def read(f):
+            t = pl.read_parquet(CACHE_DIR / version / split / Path(f).name, columns=["item_id", *TAB_FEATURES])
+            return t["item_id"].to_numpy(), t.drop("item_id").fill_nan(None).to_numpy().astype(np.float32)
+
+        if self.tab_stats is None:
+            sample = np.concatenate([read(f)[1] for f in files[:8]])
+            self.tab_stats = {"mean": np.nanmean(sample, 0).tolist(), "std": (np.nanstd(sample, 0) + 1e-6).tolist()}
+            del sample
+        mean = np.array(self.tab_stats["mean"], np.float32)
+        std = np.array(self.tab_stats["std"], np.float32)
+        out = np.empty((self.m_off[-1], len(TAB_FEATURES)), dtype=np.float16)
         off = 0
         for f in files:
-            t = pl.read_parquet(CACHE_DIR / version / split / Path(f).name, columns=["item_id", *TAB_FEATURES])
-            n = len(t)
-            if not np.array_equal(t["item_id"].to_numpy(), self.item_id[off : off + n]):
+            ids, x = read(f)
+            n = len(ids)
+            if not np.array_equal(ids, self.item_id[off : off + n]):
                 raise ValueError(f"{f}: порядок кандидатов в кэше {version} не совпадает с сырыми данными")
+            x -= mean
+            x /= std
+            np.clip(x, -5, 5, out=x)
+            out[off : off + n] = np.nan_to_num(x, nan=0.0)
             off += n
-            parts.append(t.drop("item_id").fill_nan(None).to_numpy().astype(np.float32))
-        x = np.concatenate(parts)
-        if self.tab_stats is None:
-            sample = x[:: max(1, len(x) // 2_000_000)]
-            self.tab_stats = {"mean": np.nanmean(sample, 0).tolist(), "std": (np.nanstd(sample, 0) + 1e-6).tolist()}
-        x = (x - np.array(self.tab_stats["mean"], np.float32)) / np.array(self.tab_stats["std"], np.float32)
-        return np.nan_to_num(np.clip(x, -5, 5), nan=0.0).astype(np.float16)
+        if off != len(out):
+            raise ValueError(f"кэш {version}/{split}: {off:,} строк вместо {len(out):,}")
+        return out
 
     def set_soft_targets(self, path) -> None:
         """Скоры учителя (feed_id, item_id, score) -> мягкие цели для кандидатов этого сплита."""
