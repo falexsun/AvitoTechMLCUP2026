@@ -12,8 +12,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from avito_cup.data import EMB_DIM, load_item_embeddings
+from avito_cup.paths import CACHE_DIR
 
 HIST_LEN = 128
+COVIS_NN = ["cv_wsum", "cv_norm", "cv_max", "cv_n", "cv_pop_log"]  # признаки co-visitation на вход
 CAT_TOKENS = 16  # сколько категорий истории (самых частых) превращаем в токены-агрегаты
 N_CATS = 64  # category_id < 64 во всех сплитах
 N_TYPES = 16
@@ -24,7 +26,7 @@ F_COLS = ["f1", "f2", "f3", "f4", "f5"]
 class FeedData:
     """Плоские numpy-массивы лент одного сплита + смещения; компактно в памяти и быстро режется на ленты."""
 
-    def __init__(self, files, split: str, hist_len: int = HIST_LEN, cat_tokens: bool = False):
+    def __init__(self, files, split: str, hist_len: int = HIST_LEN, cat_tokens: bool = False, covis: str | None = None):
         cols = [
             "feed_id",
             "user_embedding",
@@ -68,11 +70,27 @@ class FeedData:
         self.c_idx = flat("item_id__embedding_idx", np.int32, -1)
         self.c_cat = np.clip(flat("category_id", np.int16), 0, N_CATS - 1)
         self.c_f = np.stack([flat(c, np.float32) for c in F_COLS], 1)
+        self.c_cv = self._load_covis(covis, split) if covis else None
         self.target = flat("target", np.int8) if split != "test" else None
         self.h_idx = flat("history__item_id__embedding_idx", np.int32, -1)
         self.h_cat = np.clip(flat("history__category_id", np.int16), 0, N_CATS - 1)
         self.h_type = np.clip(flat("history__event_type", np.int8), 0, N_TYPES - 1)
         self.h_src = np.clip(flat("history__event_source", np.int8), 0, N_SOURCES - 1)
+
+    def _load_covis(self, name: str, split: str) -> np.ndarray:
+        """Признаки co-visitation кандидатов (log1p), в порядке кандидатов лент; нет связи — 0."""
+        files = sorted((CACHE_DIR / name / split).glob("*.parquet"))
+        keys = pl.DataFrame({"feed_id": np.repeat(self.feed_id, np.diff(self.m_off)), "item_id": self.item_id})
+        tab = (
+            pl.read_parquet(files, columns=["feed_id", "item_id", *COVIS_NN])
+            .with_columns(pl.col("feed_id").cast(keys["feed_id"].dtype), pl.col("item_id").cast(keys["item_id"].dtype))
+            .join(keys.select("feed_id").unique(), on="feed_id", how="semi")
+            .unique(["feed_id", "item_id"])
+        )
+        out = keys.join(tab, on=["feed_id", "item_id"], how="left").select(
+            pl.col(c).fill_null(0).clip(lower_bound=0).log1p().cast(pl.Float32) for c in COVIS_NN
+        )
+        return out.to_numpy()
 
     def _build_cat_tokens(self, df: pl.DataFrame) -> None:
         """Токен на категорию истории: число событий, число действий, позиция самого свежего (до CAT_TOKENS штук)."""
@@ -161,6 +179,11 @@ class Collate:
             "c_miss": pad((b, mm), d.c_idx[c_rows] < 0, c_b, c_p, np.float32),
             "c_cat": pad((b, mm), d.c_cat[c_rows], c_b, c_p, np.int64),
             "c_f": pad((b, mm, len(F_COLS)), d.c_f[c_rows], c_b, c_p, np.float32),
+            **(
+                {"c_cv": pad((b, mm, len(COVIS_NN)), d.c_cv[c_rows], c_b, c_p, np.float32)}
+                if d.c_cv is not None
+                else {}
+            ),
             "c_mask": pad((b, mm), True, c_b, c_p, bool, False),
             "h_emb": pad((b, hm, EMB_DIM), _gather(self.emb, d.h_idx[h_rows]), h_b, h_p, np.float32),
             "h_cat": pad((b, hm), d.h_cat[h_rows], h_b, h_p, np.int64),
@@ -215,6 +238,7 @@ class HistoryRanker(nn.Module):
         dropout: float = 0.1,
         hist_len: int = HIST_LEN,
         cat_tokens: bool = False,
+        covis: bool = False,
     ):
         super().__init__()
         self.hist_len = hist_len
@@ -223,7 +247,8 @@ class HistoryRanker(nn.Module):
             self.t_type = nn.Parameter(torch.zeros(dim))
         self.item_proj = nn.Linear(EMB_DIM, dim)
         self.cat = nn.Embedding(N_CATS, dim)
-        self.c_extra = nn.Linear(len(F_COLS) + 1 + 4, dim)  # f1..f5, missing, 4 «ручных» сходства
+        # f1..f5, missing, 4 «ручных» сходства (+ признаки co-visitation)
+        self.c_extra = nn.Linear(len(F_COLS) + 1 + 4 + (len(COVIS_NN) if covis else 0), dim)
         self.h_type = nn.Embedding(N_TYPES, dim)
         self.h_src = nn.Embedding(N_SOURCES, dim)
         self.h_pos = nn.Embedding(hist_len, dim)
@@ -243,7 +268,10 @@ class HistoryRanker(nn.Module):
         recent = h_mask & (torch.arange(h_mask.shape[1], device=h_mask.device) < 20)
         s_r20 = sim.masked_fill(~recent[:, None, :], -2.0).max(-1).values.clamp_min(-1.0)
         s_user = torch.einsum("bmd,bd->bm", c_emb, b["user"])
-        extra = torch.cat([b["c_f"], b["c_miss"][..., None], torch.stack([s_user, s_max, s_mean, s_r20], -1)], -1)
+        parts = [b["c_f"], b["c_miss"][..., None], torch.stack([s_user, s_max, s_mean, s_r20], -1)]
+        if "c_cv" in b:
+            parts.append(b["c_cv"])
+        extra = torch.cat(parts, -1)
 
         x = self.item_proj(c_emb) + self.cat(b["c_cat"]) + self.c_extra(extra)
         pos = torch.arange(h_emb.shape[1], device=h_emb.device).clamp_max(self.hist_len - 1)

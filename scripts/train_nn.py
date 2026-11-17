@@ -14,6 +14,7 @@ import numpy as np
 import polars as pl
 import torch
 from loguru import logger
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
 from avito_cup.data import impression_files
 from avito_cup.metrics import evaluate
@@ -73,15 +74,17 @@ def rescore_model(model_dir: str, workers: int) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(out_dir / "model.pt", weights_only=True)
     c = ckpt["cfg"]
-    hl, ct = c.get("hist_len", HIST_LEN), c.get("cat_tokens", False)
-    model = HistoryRanker(dim=c["dim"], layers=c["layers"], dropout=c["dropout"], hist_len=hl, cat_tokens=ct).to(device)
+    hl, ct, cv = c.get("hist_len", HIST_LEN), c.get("cat_tokens", False), c.get("covis")
+    model = HistoryRanker(
+        dim=c["dim"], layers=c["layers"], dropout=c["dropout"], hist_len=hl, cat_tokens=ct, covis=bool(cv)
+    ).to(device)
     model.load_state_dict(ckpt["model"])
-    val = FeedData(impression_files("val"), "val", hl, ct)
+    val = FeedData(impression_files("val"), "val", hl, ct, cv)
     m, s = val_metrics(model, val, 256, workers, device)
     logger.info(f"{out_dir.name}: val ndcg {m['ndcg']:.4f}")
     rows = {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "val_scores.parquet")
-    test = FeedData(impression_files("test"), "test", hl, ct)
+    test = FeedData(impression_files("test"), "test", hl, ct, cv)
     s = predict(model, test, 256, workers, device)
     rows = {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "test_scores.parquet")
@@ -110,6 +113,10 @@ def rescore_model(model_dir: str, workers: int) -> None:
 @click.option("--hist-len", type=int, default=HIST_LEN)
 @click.option("--loss", "loss_name", type=click.Choice(list(LOSSES)), default="softmax")
 @click.option("--cat-tokens", is_flag=True, help="Добавить токены-агрегаты по категориям всей истории.")
+@click.option("--covis", default=None, help="Таблица co-visitation на вход кандидатам, например covis/w5_q64.")
+@click.option(
+    "--ema", type=float, default=0.0, help="Затухание EMA весов (0 — выкл.); оценка и чекпоинт — по EMA-модели."
+)
 @click.option(
     "--half",
     type=click.Choice(["none", "complement"]),
@@ -137,6 +144,8 @@ def main(
     cat_tokens,
     half,
     score_train,
+    covis,
+    ema,
 ):
     if rescore:
         return rescore_model(rescore, workers)
@@ -158,6 +167,8 @@ def main(
         loss=loss_name,
         seed=seed,
         cat_tokens=cat_tokens,
+        covis=covis,
+        ema=ema,
         half=half,
     )
 
@@ -169,11 +180,15 @@ def main(
         train_list = [f for f in all_train if f.name not in names]
     else:
         train_list = pick(all_train, train_files)
-    train = FeedData(train_list, "train", hist_len, cat_tokens)
-    val = FeedData(impression_files("val"), "val", hist_len, cat_tokens)
+    train = FeedData(train_list, "train", hist_len, cat_tokens, covis)
+    val = FeedData(impression_files("val"), "val", hist_len, cat_tokens, covis)
     logger.info(f"данные: train {len(train):,} лент, val {len(val):,} лент, {time.time() - t:.0f} с")
 
-    model = HistoryRanker(dim=dim, layers=layers, dropout=dropout, hist_len=hist_len, cat_tokens=cat_tokens).to(device)
+    model = HistoryRanker(
+        dim=dim, layers=layers, dropout=dropout, hist_len=hist_len, cat_tokens=cat_tokens, covis=bool(covis)
+    ).to(device)
+    ema_model = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(ema)) if ema else None
+    eval_model = ema_model.module if ema_model is not None else model
     loss_fn = LOSSES[loss_name]
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
@@ -197,18 +212,20 @@ def main(
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
+            if ema_model is not None:
+                ema_model.update_parameters(model)
             step += 1
             run_loss += loss.item()
             if i % 200 == 0:
                 logger.info(f"эпоха {epoch + 1} шаг {i}/{len(dl)} loss {run_loss / 200:.4f} ({time.time() - t:.0f} с)")
                 run_loss = 0.0
             if i % eval_every == 0 or i == len(dl):
-                m, s = val_metrics(model, val, 256, workers, device)
+                m, s = val_metrics(eval_model, val, 256, workers, device)
                 history.append({"epoch": epoch + 1, "step": step, **m})
                 logger.info(f"val: эпоха {epoch + 1} шаг {i}: ndcg {m['ndcg']:.4f} (лучший {max(best, m['ndcg']):.4f})")
                 if m["ndcg"] > best:
                     best, best_scores = m["ndcg"], s
-                    torch.save({"model": model.state_dict(), "cfg": cfg}, out_dir / "model.pt")
+                    torch.save({"model": eval_model.state_dict(), "cfg": cfg}, out_dir / "model.pt")
 
     pl.DataFrame(
         {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": best_scores}
@@ -220,7 +237,7 @@ def main(
     if do_predict:
         model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
         del train
-        test = FeedData(impression_files("test"), "test", hist_len, cat_tokens)
+        test = FeedData(impression_files("test"), "test", hist_len, cat_tokens, covis)
         s = predict(model, test, 256, workers, device)
         sub = pl.DataFrame(
             {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
@@ -233,7 +250,7 @@ def main(
         model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
         parts = []
         for i in range(0, len(cache_set), 64):
-            part = FeedData(cache_set[i : i + 64], "train", hist_len, cat_tokens)
+            part = FeedData(cache_set[i : i + 64], "train", hist_len, cat_tokens, covis)
             s = predict(model, part, 256, workers, device)
             rows = {"feed_id": np.repeat(part.feed_id, np.diff(part.m_off)), "item_id": part.item_id, "score": s}
             parts.append(pl.DataFrame(rows))

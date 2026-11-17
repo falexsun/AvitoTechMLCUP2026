@@ -45,14 +45,17 @@ def load_frame(version: str, split: str, features: list[str], n_files: int | Non
         names = [c for c in pl.read_parquet_schema(files[0]) if c in features]
         extra[name] = (files, names)
     from_extra = {c for _, names in extra.values() for c in names}
-    base = [c for c in features if c not in from_extra]
+    pal = data_cfg.get("pal")  # PAL: позиция в продовой ленте — признак только при обучении
+    base = [c for c in features if c not in from_extra and c not in PAL_FEATURES]
     cols = ["feed_id", "item_id", *base] + (["target"] if split != "test" else [])
     train_filters = split == "train"
     if train_filters and data_cfg.get("last_days"):
         cols.append("timestamp")
+    if pal and train_filters:
+        cols.append("pos")
     df = pl.read_parquet(cached_files(version, split, n_files), columns=list(dict.fromkeys(cols)))
     for files, names in extra.values():
-        tab = pl.read_parquet(files, columns=["feed_id", "item_id", *names])
+        tab = pl.read_parquet(files, columns=["feed_id", "item_id", *names]).unique(["feed_id", "item_id"])
         tab = tab.with_columns(pl.col("feed_id").cast(df["feed_id"].dtype), pl.col("item_id").cast(df["item_id"].dtype))
         df = df.join(
             tab.join(df.select("feed_id").unique(), on="feed_id", how="semi"), on=["feed_id", "item_id"], how="left"
@@ -60,6 +63,12 @@ def load_frame(version: str, split: str, features: list[str], n_files: int | Non
         missing = df[names[0]].null_count()
         if missing:
             raise ValueError(f"{split}: нет значений {names[0]} для {missing:,} кандидатов")
+    if pal:
+        if train_filters:
+            rank = (pl.col("pos").rank("ordinal").over("feed_id") - 1) / (pl.len().over("feed_id") - 1).clip(1)
+            df = df.with_columns(pos_rank=rank.cast(pl.Float32), pos_end_rank=(1 - rank).cast(pl.Float32)).drop("pos")
+        else:  # на val/test порядок случайный — «как будто все кандидаты показаны в одной точке ленты»
+            df = df.with_columns(pos_rank=pl.lit(pal[0], pl.Float32), pos_end_rank=pl.lit(pal[1], pl.Float32))
     if train_filters and data_cfg.get("last_days"):
         cutoff = df["timestamp"].max() - int(data_cfg["last_days"] * 86400)
         before = df["feed_id"].n_unique()
@@ -80,6 +89,7 @@ def load_frame(version: str, split: str, features: list[str], n_files: int | Non
 
 
 ADV_FEATURES = ["M", "H", "H_emb", "h_act_share", "h_n_cats", "ue_zero"]
+PAL_FEATURES = ["pos_rank", "pos_end_rank"]
 
 
 def adversarial_weights(version: str, train: pl.DataFrame, clip: float = 10.0) -> np.ndarray:
