@@ -9,3 +9,4 @@
 | 17.11.2026 | fa | 20261116-1758_fa_catboost_history_v1_gpu | 0.3703 | 0.3601 | 2b0b00d | История v1, 256 файлов train (123 млн строк), GPU, lr 0.08, 3611 деревьев. Public ниже val на 0.010 |
 | 17.11.2026 | fa | blend_cb1703_nn3653_w06 | 0.3716 | 0.3623 | e1b73cc | Ансамбль: 0.6 × CatBoost v1 GPU + 0.4 × нейросеть (cross-attention на историю), z-нормировка в ленте. Public ниже val на 0.009 |
 | 17.11.2026 | fa | blend_cb1703_nnfull3764 | 0.3772 | 0.3719 | 37f3b70 | Ансамбль: 0.15 × CatBoost v1 GPU + 0.85 × нейросеть на весь train (dim 128, 4 эпохи, голова в float32). Public ниже val на 0.005 |
+| 17.11.2026 | fa | blend_night_cbcv_3nn | 0.3810 | 0.3757 | 8b0ceb7 | Ансамбль: 0.2 × CatBoost v1 + co-visitation (64 файла) + 0.5 × нейросеть с историей 256 + 0.3 × нейросеть softmax+BCE. Public ниже val на 0.005 |
