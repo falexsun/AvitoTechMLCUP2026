@@ -3,6 +3,8 @@
 Одна лента = один элемент датасета. Лоссы: listwise softmax (по умолчанию), softmax + BCE, LambdaRank (ΔNDCG).
 Эмбеддинги объявлений читаются из memmap своего сплита в collate (int8 -> float, нормировка).
 История обрезается до hist_len самых свежих событий (позиция 0 — самое свежее; по умолчанию HIST_LEN).
+С item_ids у кандидатов и событий истории есть обучаемые ID-эмбеддинги объявлений: два хеша item_id
+в общую таблицу ID_BUCKETS × ID_DIM (объявлений ~100 млн, своя строка на каждое не помещается в GPU).
 """
 
 from pathlib import Path
@@ -33,6 +35,16 @@ N_CATS = 64  # category_id < 64 во всех сплитах
 N_TYPES = 16
 N_SOURCES = 32
 F_COLS = ["f1", "f2", "f3", "f4", "f5"]
+ID_BUCKETS = 1 << 23  # строк в таблице ID-эмбеддингов
+ID_DIM = 32
+_HASH_A = np.array([0x9E3779B1, 0x85EBCA77], dtype=np.uint64)  # два мультипликативных хеша
+_HASH_B = np.array([0x165667B1, 0x27D4EB2F], dtype=np.uint64)
+
+
+def hash_ids(item_id: np.ndarray) -> np.ndarray:
+    """item_id -> (n, 2) индексы строк таблицы ID-эмбеддингов."""
+    x = item_id.astype(np.uint64)[:, None]
+    return (((x * _HASH_A + _HASH_B) & np.uint64(0xFFFFFFFF)) >> np.uint64(32 - 23)).astype(np.int64)
 
 
 class FeedData:
@@ -47,6 +59,7 @@ class FeedData:
         covis: str | None = None,
         tab: str | None = None,
         tab_stats: dict | None = None,
+        item_ids: bool = False,
     ):
         cols = [
             "feed_id",
@@ -59,6 +72,7 @@ class FeedData:
             "history__event_type",
             "history__event_source",
             "history__item_id__embedding_idx",
+            *(["history__item_id"] if item_ids else []),
         ]
         df = pl.read_parquet(files, columns=cols + (["target"] if split != "test" else []))
         self.cat_tokens = cat_tokens
@@ -71,6 +85,7 @@ class FeedData:
                 "history__event_type",
                 "history__event_source",
                 "history__item_id__embedding_idx",
+                *(["history__item_id"] if item_ids else []),
             ]
         )
         self.split = split  # компактные типы: на весь train (247 млн кандидатов) это ~10 ГБ вместо ~25
@@ -100,6 +115,7 @@ class FeedData:
         self.h_cat = np.clip(flat("history__category_id", np.int16), 0, N_CATS - 1)
         self.h_type = np.clip(flat("history__event_type", np.int8), 0, N_TYPES - 1)
         self.h_src = np.clip(flat("history__event_source", np.int8), 0, N_SOURCES - 1)
+        self.h_item = flat("history__item_id", np.int32) if item_ids else None
 
     def _load_tab(self, version: str, split: str, files) -> np.ndarray:
         """Табличные признаки кандидатов из кэша CatBoost (тот же порядок строк), стандартизованные, float16.
@@ -263,6 +279,14 @@ class Collate:
             "h_type": pad((b, hm), d.h_type[h_rows], h_b, h_p, np.int64),
             "h_src": pad((b, hm), d.h_src[h_rows], h_b, h_p, np.int64),
             "h_mask": pad((b, hm), True, h_b, h_p, bool, False),
+            **(
+                {
+                    "c_hid": pad((b, mm, 2), hash_ids(d.item_id[c_rows]), c_b, c_p, np.int64),
+                    "h_hid": pad((b, hm, 2), hash_ids(d.h_item[h_rows]), h_b, h_p, np.int64),
+                }
+                if d.h_item is not None
+                else {}
+            ),
             "user": torch.from_numpy(d.user[ids].astype(np.float32)),
             "rows": torch.from_numpy(c_rows),
         }
@@ -315,9 +339,16 @@ class HistoryRanker(nn.Module):
         cat_tokens: bool = False,
         covis: bool = False,
         tab: bool = False,
+        item_ids: bool = False,
+        id_dropout: float = 0.2,
     ):
         super().__init__()
         self.hist_len = hist_len
+        self.id_dropout = id_dropout
+        if item_ids:  # обучаемые ID объявлений; маленькая инициализация — для новых объявлений вклад ~0
+            self.id_emb = nn.Embedding(ID_BUCKETS, ID_DIM)
+            nn.init.normal_(self.id_emb.weight, std=0.01)
+            self.id_proj = nn.Linear(ID_DIM, dim)
         if cat_tokens:  # токены-агрегаты по категориям — дополнительные ключи cross-attention
             self.t_proj = nn.Linear(3, dim)
             self.t_type = nn.Parameter(torch.zeros(dim))
@@ -357,6 +388,9 @@ class HistoryRanker(nn.Module):
         pos = torch.arange(h_emb.shape[1], device=h_emb.device).clamp_max(self.hist_len - 1)
         hist = self.item_proj(h_emb) + self.cat(b["h_cat"]) + self.h_type(b["h_type"]) + self.h_src(b["h_src"])
         hist = hist + self.h_pos(pos)[None]
+        if "c_hid" in b:
+            x = x + self.ids(b["c_hid"])
+            hist = hist + self.ids(b["h_hid"])
         user = self.user_proj(b["user"])[:, None, :]
         keys, pads = [user, hist], [torch.zeros_like(h_mask[:, :1]), ~h_mask]  # токен пользователя всегда доступен
         if "t_cat" in b:
@@ -371,6 +405,14 @@ class HistoryRanker(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             out = self.head(x.float()).squeeze(-1)
         return out.masked_fill(c_pad, -1e4)
+
+    def ids(self, hid: torch.Tensor) -> torch.Tensor:
+        """Сумма двух хеш-строк -> dim. На обучении часть объявлений теряет ID (как новые объявления в test)."""
+        v = self.id_emb(hid).sum(-2)
+        if self.training and self.id_dropout > 0:
+            keep = torch.rand(v.shape[:-1], device=v.device) >= self.id_dropout
+            v = v * keep[..., None]
+        return self.id_proj(v)
 
 
 def distill_loss(scores: torch.Tensor, soft: torch.Tensor, mask: torch.Tensor, temp: float = 1.0) -> torch.Tensor:

@@ -75,7 +75,7 @@ def rescore_model(model_dir: str, workers: int) -> None:
     ckpt = torch.load(out_dir / "model.pt", weights_only=True)
     c = ckpt["cfg"]
     hl, ct, cv = c.get("hist_len", HIST_LEN), c.get("cat_tokens", False), c.get("covis")
-    tb, ts = c.get("tab"), c.get("tab_stats")
+    tb, ts, ii = c.get("tab"), c.get("tab_stats"), c.get("item_ids", False)
     model = HistoryRanker(
         dim=c["dim"],
         layers=c["layers"],
@@ -84,14 +84,15 @@ def rescore_model(model_dir: str, workers: int) -> None:
         cat_tokens=ct,
         covis=bool(cv),
         tab=bool(tb),
+        item_ids=ii,
     ).to(device)
     model.load_state_dict(ckpt["model"])
-    val = FeedData(impression_files("val"), "val", hl, ct, cv, tb, ts)
+    val = FeedData(impression_files("val"), "val", hl, ct, cv, tb, ts, item_ids=ii)
     m, s = val_metrics(model, val, 256, workers, device)
     logger.info(f"{out_dir.name}: val ndcg {m['ndcg']:.4f}")
     rows = {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "val_scores.parquet")
-    test = FeedData(impression_files("test"), "test", hl, ct, cv, tb, ts)
+    test = FeedData(impression_files("test"), "test", hl, ct, cv, tb, ts, item_ids=ii)
     s = predict(model, test, 256, workers, device)
     rows = {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "test_scores.parquet")
@@ -143,6 +144,8 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default=None,
     help="Продолжить обучение с весов model.pt другого прогона (архитектура должна совпадать).",
 )
+@click.option("--item-ids", is_flag=True, help="Обучаемые ID-эмбеддинги объявлений (хеширование item_id).")
+@click.option("--id-dropout", type=float, default=0.2, help="Доля объявлений без ID на обучении.")
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -171,6 +174,8 @@ def main(
     kd_weight,
     kd_every,
     init_from,
+    item_ids,
+    id_dropout,
 ):
     if rescore:
         return rescore_model(rescore, workers)
@@ -200,6 +205,8 @@ def main(
         kd_weight=kd_weight,
         kd_every=kd_every,
         init=str(init_from) if init_from else None,
+        item_ids=item_ids,
+        id_dropout=id_dropout,
     )
 
     t = time.time()
@@ -210,9 +217,9 @@ def main(
         train_list = [f for f in all_train if f.name not in names]
     else:
         train_list = pick(all_train, train_files)
-    train = FeedData(train_list, "train", hist_len, cat_tokens, covis, tab)
+    train = FeedData(train_list, "train", hist_len, cat_tokens, covis, tab, item_ids=item_ids)
     cfg["tab_stats"] = train.tab_stats  # стандартизация табличных признаков — по train, для val/test те же
-    val = FeedData(impression_files("val"), "val", hist_len, cat_tokens, covis, tab, train.tab_stats)
+    val = FeedData(impression_files("val"), "val", hist_len, cat_tokens, covis, tab, train.tab_stats, item_ids)
     logger.info(f"данные: train {len(train):,} лент, val {len(val):,} лент, {time.time() - t:.0f} с")
 
     model = HistoryRanker(
@@ -223,6 +230,8 @@ def main(
         cat_tokens=cat_tokens,
         covis=bool(covis),
         tab=bool(tab),
+        item_ids=item_ids,
+        id_dropout=id_dropout,
     ).to(device)
     if init_from:  # продолжение: стартуем с сохранённых (EMA-)весов, расписание lr — заново
         model.load_state_dict(torch.load(init_from, weights_only=True)["model"])
@@ -231,11 +240,18 @@ def main(
     eval_model = ema_model.module if ema_model is not None else model
     loss_fn = LOSSES[loss_name]
     n_params = sum(p.numel() for p in model.parameters())
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    # таблица ID-эмбеддингов — без weight decay: иначе AdamW каждый шаг сжимал бы все 8 млн строк, даже не из батча
+    groups = [
+        {"params": [p for n, p in model.named_parameters() if not n.startswith("id_emb")], "weight_decay": 0.01},
+        {"params": [p for n, p in model.named_parameters() if n.startswith("id_emb")], "weight_decay": 0.0},
+    ]
+    opt = torch.optim.AdamW([g for g in groups if g["params"]], lr=lr)
     dl = loader(train, batch, workers, shuffle=True)
     kd_iter = None
     if distill:  # ленты test с мягкими целями учителя; меток test не видим
-        kd_data = FeedData(impression_files("test"), "test", hist_len, cat_tokens, covis, tab, train.tab_stats)
+        kd_data = FeedData(
+            impression_files("test"), "test", hist_len, cat_tokens, covis, tab, train.tab_stats, item_ids
+        )
         kd_data.set_soft_targets(distill)
         kd_loader = loader(kd_data, batch, 2, shuffle=True)
 
@@ -295,7 +311,7 @@ def main(
     if do_predict:
         model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
         del train
-        test = FeedData(impression_files("test"), "test", hist_len, cat_tokens, covis, tab, cfg["tab_stats"])
+        test = FeedData(impression_files("test"), "test", hist_len, cat_tokens, covis, tab, cfg["tab_stats"], item_ids)
         s = predict(model, test, 256, workers, device)
         sub = pl.DataFrame(
             {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
@@ -308,7 +324,9 @@ def main(
         model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
         parts = []
         for i in range(0, len(cache_set), 64):
-            part = FeedData(cache_set[i : i + 64], "train", hist_len, cat_tokens, covis, tab, cfg["tab_stats"])
+            part = FeedData(
+                cache_set[i : i + 64], "train", hist_len, cat_tokens, covis, tab, cfg["tab_stats"], item_ids
+            )
             s = predict(model, part, 256, workers, device)
             rows = {"feed_id": np.repeat(part.feed_id, np.diff(part.m_off)), "item_id": part.item_id, "score": s}
             parts.append(pl.DataFrame(rows))

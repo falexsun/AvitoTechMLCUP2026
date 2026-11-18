@@ -31,6 +31,8 @@ def build(cfg, device):
         cat_tokens=cfg.get("cat_tokens", False),
         covis=bool(cfg.get("covis")),
         tab=bool(cfg.get("tab")),
+        item_ids=cfg.get("item_ids", False),
+        id_dropout=cfg.get("id_dropout", 0.2),
     )
     return model.to(device)
 
@@ -44,6 +46,7 @@ def data(split, cfg):
         cfg.get("covis"),
         cfg.get("tab"),
         cfg.get("tab_stats"),
+        item_ids=cfg.get("item_ids", False),
     )
 
 
