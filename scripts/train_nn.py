@@ -136,6 +136,13 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default="none",
     help="complement — учиться на 256 файлах train, НЕ входящих в кэш признаков (для stacking в CatBoost).",
 )
+@click.option(
+    "--init",
+    "init_from",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Продолжить обучение с весов model.pt другого прогона (архитектура должна совпадать).",
+)
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -163,6 +170,7 @@ def main(
     distill,
     kd_weight,
     kd_every,
+    init_from,
 ):
     if rescore:
         return rescore_model(rescore, workers)
@@ -191,6 +199,7 @@ def main(
         distill=distill,
         kd_weight=kd_weight,
         kd_every=kd_every,
+        init=str(init_from) if init_from else None,
     )
 
     t = time.time()
@@ -215,6 +224,9 @@ def main(
         covis=bool(covis),
         tab=bool(tab),
     ).to(device)
+    if init_from:  # продолжение: стартуем с сохранённых (EMA-)весов, расписание lr — заново
+        model.load_state_dict(torch.load(init_from, weights_only=True)["model"])
+        logger.info(f"веса загружены из {init_from}")
     ema_model = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(ema)) if ema else None
     eval_model = ema_model.module if ema_model is not None else model
     loss_fn = LOSSES[loss_name]
