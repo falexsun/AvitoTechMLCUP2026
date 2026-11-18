@@ -33,6 +33,7 @@ def build(cfg, device):
         tab=bool(cfg.get("tab")),
         item_ids=cfg.get("item_ids", False),
         id_dropout=cfg.get("id_dropout", 0.2),
+        hist_views=tuple(cfg.get("hist_views", ())),
     )
     return model.to(device)
 

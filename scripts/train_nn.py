@@ -76,6 +76,7 @@ def rescore_model(model_dir: str, workers: int) -> None:
     c = ckpt["cfg"]
     hl, ct, cv = c.get("hist_len", HIST_LEN), c.get("cat_tokens", False), c.get("covis")
     tb, ts, ii = c.get("tab"), c.get("tab_stats"), c.get("item_ids", False)
+    hv = tuple(c.get("hist_views", ()))
     model = HistoryRanker(
         dim=c["dim"],
         layers=c["layers"],
@@ -85,6 +86,7 @@ def rescore_model(model_dir: str, workers: int) -> None:
         covis=bool(cv),
         tab=bool(tb),
         item_ids=ii,
+        hist_views=hv,
     ).to(device)
     model.load_state_dict(ckpt["model"])
     val = FeedData(impression_files("val"), "val", hl, ct, cv, tb, ts, item_ids=ii)
@@ -146,6 +148,7 @@ def rescore_model(model_dir: str, workers: int) -> None:
 )
 @click.option("--item-ids", is_flag=True, help="Обучаемые ID-эмбеддинги объявлений (хеширование item_id).")
 @click.option("--id-dropout", type=float, default=0.2, help="Доля объявлений без ID на обучении.")
+@click.option("--hist-views", default="", help="Доп. взгляды на историю через запятую: act, recent32, ...")
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -176,7 +179,9 @@ def main(
     init_from,
     item_ids,
     id_dropout,
+    hist_views,
 ):
+    hist_views = tuple(v for v in hist_views.split(",") if v)
     if rescore:
         return rescore_model(rescore, workers)
     seed_everything(seed)
@@ -207,6 +212,7 @@ def main(
         init=str(init_from) if init_from else None,
         item_ids=item_ids,
         id_dropout=id_dropout,
+        hist_views=list(hist_views),
     )
 
     t = time.time()
@@ -232,6 +238,7 @@ def main(
         tab=bool(tab),
         item_ids=item_ids,
         id_dropout=id_dropout,
+        hist_views=hist_views,
     ).to(device)
     if init_from:  # продолжение: стартуем с сохранённых (EMA-)весов, расписание lr — заново
         model.load_state_dict(torch.load(init_from, weights_only=True)["model"])

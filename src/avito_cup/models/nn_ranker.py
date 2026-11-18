@@ -5,6 +5,8 @@
 История обрезается до hist_len самых свежих событий (позиция 0 — самое свежее; по умолчанию HIST_LEN).
 С item_ids у кандидатов и событий истории есть обучаемые ID-эмбеддинги объявлений: два хеша item_id
 в общую таблицу ID_BUCKETS × ID_DIM (объявлений ~100 млн, своя строка на каждое не помещается в GPU).
+hist_views — дополнительные «взгляды» кандидата на историю в каждом блоке (своё cross-attention по подмножеству
+событий): "act" — только действия (не просмотры), "recentN" — только N самых свежих событий.
 """
 
 from pathlib import Path
@@ -35,6 +37,7 @@ N_CATS = 64  # category_id < 64 во всех сплитах
 N_TYPES = 16
 N_SOURCES = 32
 F_COLS = ["f1", "f2", "f3", "f4", "f5"]
+VIEW_TYPE = 1  # event_type просмотра; остальные — действия
 ID_BUCKETS = 1 << 23  # строк в таблице ID-эмбеддингов
 ID_DIM = 32
 _HASH_A = np.array([0x9E3779B1, 0x85EBCA77], dtype=np.uint64)  # два мультипликативных хеша
@@ -313,18 +316,26 @@ class Collate:
 class Block(nn.Module):
     """Pre-norm: self-attention кандидатов, cross-attention на историю, FFN."""
 
-    def __init__(self, dim: int, heads: int, dropout: float):
+    def __init__(self, dim: int, heads: int, dropout: float, n_views: int = 0):
         super().__init__()
         self.n1, self.n2, self.n3 = nn.LayerNorm(dim), nn.LayerNorm(dim), nn.LayerNorm(dim)
         self.self_attn = nn.MultiheadAttention(dim, heads, dropout=dropout, batch_first=True)
         self.cross_attn = nn.MultiheadAttention(dim, heads, dropout=dropout, batch_first=True)
         self.ffn = nn.Sequential(nn.Linear(dim, dim * 2), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim * 2, dim))
+        if n_views:  # отдельное cross-attention на каждое подмножество истории
+            self.v_norm = nn.ModuleList(nn.LayerNorm(dim) for _ in range(n_views))
+            self.v_attn = nn.ModuleList(
+                nn.MultiheadAttention(dim, heads, dropout=dropout, batch_first=True) for _ in range(n_views)
+            )
 
-    def forward(self, x, c_pad, hist, h_pad):
+    def forward(self, x, c_pad, hist, h_pad, view_pads=()):
         y = self.n1(x)
         x = x + self.self_attn(y, y, y, key_padding_mask=c_pad, need_weights=False)[0]
         y = self.n2(x)
         x = x + self.cross_attn(y, hist, hist, key_padding_mask=h_pad, need_weights=False)[0]
+        for norm, attn, vp in zip(getattr(self, "v_norm", ()), getattr(self, "v_attn", ()), view_pads, strict=True):
+            y = norm(x)
+            x = x + attn(y, hist, hist, key_padding_mask=vp, need_weights=False)[0]
         return x + self.ffn(self.n3(x))
 
 
@@ -341,9 +352,14 @@ class HistoryRanker(nn.Module):
         tab: bool = False,
         item_ids: bool = False,
         id_dropout: float = 0.2,
+        hist_views: tuple[str, ...] = (),
     ):
         super().__init__()
         self.hist_len = hist_len
+        for v in hist_views:
+            if v != "act" and not (v.startswith("recent") and v[6:].isdigit()):
+                raise ValueError(f"неизвестный взгляд на историю: {v}")
+        self.hist_views = tuple(hist_views)
         self.id_dropout = id_dropout
         if item_ids:  # обучаемые ID объявлений; маленькая инициализация — для новых объявлений вклад ~0
             self.id_emb = nn.Embedding(ID_BUCKETS, ID_DIM)
@@ -363,7 +379,7 @@ class HistoryRanker(nn.Module):
         self.h_pos = nn.Embedding(hist_len, dim)
         self.user_proj = nn.Linear(EMB_DIM, dim)
         self.h_norm = nn.LayerNorm(dim)
-        self.blocks = nn.ModuleList(Block(dim, heads, dropout) for _ in range(layers))
+        self.blocks = nn.ModuleList(Block(dim, heads, dropout, len(self.hist_views)) for _ in range(layers))
         self.head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
 
     def forward(self, b):
@@ -398,13 +414,28 @@ class HistoryRanker(nn.Module):
             pads.append(~b["t_mask"])
         hist = self.h_norm(torch.cat(keys, 1))
         h_pad = torch.cat(pads, 1)
+        view_pads = [self._view_pad(v, b, h_pad) for v in self.hist_views]
         c_pad = ~b["c_mask"]
         for blk in self.blocks:
-            x = blk(x, c_pad, hist, h_pad)
+            x = blk(x, c_pad, hist, h_pad, view_pads)
         # голова — в float32: в bf16 у скоров ~3 значащих цифры, и четверть кандидатов ленты получала ничьи
         with torch.autocast(device_type=x.device.type, enabled=False):
             out = self.head(x.float()).squeeze(-1)
         return out.masked_fill(c_pad, -1e4)
+
+    @staticmethod
+    def _view_pad(view: str, b, h_pad: torch.Tensor) -> torch.Tensor:
+        """Маска ключей для взгляда: токен пользователя доступен всегда (нет пустых строк внимания), токены
+        категорий исключены, из событий истории — только нужное подмножество."""
+        h_mask = b["h_mask"]
+        if view == "act":
+            keep = h_mask & (b["h_type"] != VIEW_TYPE)
+        else:
+            keep = h_mask & (torch.arange(h_mask.shape[1], device=h_mask.device) < int(view[6:]))
+        pad = torch.ones_like(h_pad)
+        pad[:, 0] = False
+        pad[:, 1 : 1 + h_mask.shape[1]] = ~keep
+        return pad
 
     def ids(self, hid: torch.Tensor) -> torch.Tensor:
         """Сумма двух хеш-строк -> dim. На обучении часть объявлений теряет ID (как новые объявления в test)."""
