@@ -52,9 +52,12 @@ _HASH_B = np.array([0x165667B1, 0x27D4EB2F], dtype=np.uint64)
 #   tab_transform — "std" (mean/std) или "rankgauss" (квантили train -> нормальное распределение)
 #   nan_flags    — флаги пропусков табличных признаков (по одному на группу признаков с одинаковым шаблоном NaN)
 #   f4_dropout   — доля лент train, у которых f4 обнуляется (связь f4 с таргетом в train и val разная)
+#   pt_scores    — скор предобученной модели «следующий контакт» как вход кандидата (CACHE_DIR/<имя>/<сплит>.parquet,
+#                  считает scripts/pretrain_scores.py); на вход — z-оценка внутри ленты и отставание от лучшего
 PREP_DEFAULTS = dict(
-    dedup=False, stream_pos=False, clean_codes=False, tab_transform="std", nan_flags=False, f4_dropout=0.0
-)
+    dedup=False, stream_pos=False, clean_codes=False, tab_transform="std", nan_flags=False, f4_dropout=0.0,
+    pt_scores=None,
+)  # fmt: skip
 TRAIN_ONLY_SOURCES = (28, 30)
 TRAIN_ONLY_HIST_CATS = (1,)
 RG_LEVELS = 1001  # квантилей для rank-gauss
@@ -379,6 +382,7 @@ class FeedData:
         for k in HIST_ARRAYS:
             setattr(self, k, h.get(k))
         self.w = None  # веса лент для лосса (train_nn --feed-weights)
+        self.c_ps = self._load_pt_scores(prep["pt_scores"], split) if prep["pt_scores"] else None
 
     def _load_tab(self, version: str, split: str, files) -> np.ndarray:
         """Табличные признаки кандидатов из кэша CatBoost (тот же порядок строк), стандартизованные, float16.
@@ -455,6 +459,19 @@ class FeedData:
         if soft.null_count():
             raise ValueError(f"нет скоров учителя для {soft.null_count():,} кандидатов")
         self.soft = soft.to_numpy().astype(np.float32)
+
+    def _load_pt_scores(self, name: str, split: str) -> np.ndarray:
+        """Скор предобученной модели в порядке кандидатов лент (нет скора — ошибка: считается по всем лентам)."""
+        keys = pl.DataFrame({"feed_id": np.repeat(self.feed_id, np.diff(self.m_off)), "item_id": self.item_id})
+        sc = (
+            pl.read_parquet(CACHE_DIR / name / f"{split}.parquet")
+            .with_columns(pl.col("feed_id").cast(keys["feed_id"].dtype), pl.col("item_id").cast(keys["item_id"].dtype))
+            .unique(["feed_id", "item_id"])
+        )
+        out = keys.join(sc, on=["feed_id", "item_id"], how="left")["score"]
+        if out.null_count():
+            raise ValueError(f"{name}/{split}: нет скора для {out.null_count():,} кандидатов")
+        return out.cast(pl.Float32).to_numpy()
 
     def _load_covis(self, name: str, split: str) -> np.ndarray:
         """Признаки co-visitation кандидатов (log1p), в порядке кандидатов лент; нет связи — 0."""
@@ -619,6 +636,7 @@ class Collate:
                 else {}
             ),
             **({"w": torch.from_numpy(d.w[ids])} if d.w is not None else {}),
+            **({"c_ps": pad((b, mm), d.c_ps[c_rows], c_b, c_p, np.float32)} if d.c_ps is not None else {}),
             **(
                 {
                     "c_hid": pad((b, mm, 2), hash_ids(d.item_id[c_rows]), c_b, c_p, np.int64),
@@ -692,6 +710,7 @@ class HistoryRanker(nn.Module):
         hist_views: tuple[str, ...] = (),
         prep: dict | None = None,
         n_tab: int = len(TAB_FEATURES),
+        feed_rel: bool = False,
     ):
         super().__init__()
         self.prep = get_prep(prep)
@@ -714,6 +733,12 @@ class HistoryRanker(nn.Module):
         self.c_extra = nn.Linear(len(F_COLS) + 1 + 4 + (len(COVIS_NN) if covis else 0), dim)
         if tab:  # гибрид: все табличные признаки CatBoost через небольшой MLP
             self.tab = nn.Sequential(nn.Linear(n_tab, dim), nn.GELU(), nn.Linear(dim, dim))
+        self.feed_rel = feed_rel
+        if self.prep["pt_scores"]:  # скор предобученной модели: z-оценка внутри ленты и отставание от лучшего
+            self.ps = nn.Sequential(nn.Linear(2, dim), nn.GELU(), nn.Linear(dim, dim))
+        if feed_rel:  # «кандидат относительно соседей по ленте»: z-оценка и отставание от лучшего, по каждому признаку
+            n_base = len(F_COLS) + 4 + (len(COVIS_NN) if covis else 0) + (n_tab if tab else 0)
+            self.rel = nn.Sequential(nn.Linear(2 * n_base, dim), nn.GELU(), nn.Linear(dim, dim))
         self.h_type = nn.Embedding(N_TYPES, dim)
         self.h_src = nn.Embedding(N_SOURCES, dim)
         if self.prep["stream_pos"]:  # позиция внутри потока: [просмотры | действия]
@@ -750,6 +775,12 @@ class HistoryRanker(nn.Module):
         x = self.item_proj(c_emb) + self.cat(b["c_cat"]) + self.c_extra(extra)
         if "c_tab" in b:
             x = x + self.tab(b["c_tab"])
+        if "c_ps" in b:
+            x = x + self.ps(feed_relative(b["c_ps"][..., None], b["c_mask"]))
+        if self.feed_rel:
+            base = [c_f, torch.stack([s_user, s_max, s_mean, s_r20], -1)]
+            base += [b[k] for k in ("c_cv", "c_tab") if k in b]
+            x = x + self.rel(feed_relative(torch.cat(base, -1), b["c_mask"]))
         pos = torch.arange(h_emb.shape[1], device=h_emb.device).clamp_max(self.hist_len - 1)
         hist = self.item_proj(h_emb) + self.cat(b["h_cat"]) + self.h_type(b["h_type"]) + self.h_src(b["h_src"])
         hist = hist + (self.h_spos(b["h_spos"]) if "h_spos" in b else self.h_pos(pos)[None])
@@ -849,6 +880,18 @@ def lambda_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) 
     return loss.mean() if len(loss) else scores.sum() * 0
 
 
+def feed_relative(v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """(b, m, k) -> (b, m, 2k): (v - среднее по ленте) / std и (v - максимум по ленте) / std; паддинг -> 0."""
+    v = v.float()
+    m = mask[..., None].float()
+    cnt = m.sum(1, keepdim=True).clamp_min(1.0)
+    mu = (v * m).sum(1, keepdim=True) / cnt
+    sd = ((((v - mu) ** 2) * m).sum(1, keepdim=True) / cnt + 1e-6).sqrt()
+    mx = v.masked_fill(~mask[..., None], -1e9).max(1, keepdim=True).values
+    out = torch.cat([(v - mu) / sd, (v - mx) / sd], -1).clamp(-10.0, 10.0)
+    return out * m
+
+
 LOSSES = {"softmax": listwise_loss, "softmax_bce": softmax_bce_loss, "lambda": lambda_loss}
 
 
@@ -868,4 +911,5 @@ def build_model(cfg: dict) -> HistoryRanker:
         hist_views=tuple(cfg.get("hist_views", ())),
         prep=cfg.get("prep"),
         n_tab=len(TAB_FEATURES) + len(nan_cols),
+        feed_rel=cfg.get("feed_rel", False),
     )

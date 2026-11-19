@@ -17,7 +17,7 @@ from loguru import logger
 from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
 from avito_cup.data import impression_files
-from avito_cup.metrics import evaluate
+from avito_cup.metrics import evaluate, ndcg
 from avito_cup.models.nn_ranker import (
     HIST_LEN,
     LOSSES,
@@ -62,9 +62,19 @@ def shape_weights(train: FeedData, val: FeedData, clip: float = 10.0) -> np.ndar
     return w
 
 
-def loader(data: FeedData, batch: int, workers: int, shuffle: bool):
+def zone_feeds(data: FeedData, zone: str, hist_len: int) -> np.ndarray | None:
+    """Индексы лент зоны: long — 100+ кандидатов; active — короче 100, история обрезана до hist_len (т.е. длиннее)."""
+    if zone == "all":
+        return None
+    m, h = np.diff(data.m_off), np.diff(data.h_off)
+    keep = m >= 100 if zone == "long" else (m < 100) & (h >= hist_len)
+    return np.flatnonzero(keep)
+
+
+def loader(data: FeedData, batch: int, workers: int, shuffle: bool, idx: np.ndarray | None = None):
+    ds = FeedDataset(data)
     return torch.utils.data.DataLoader(
-        FeedDataset(data),
+        ds if idx is None else torch.utils.data.Subset(ds, idx.tolist()),
         batch_size=batch,
         shuffle=shuffle,
         collate_fn=Collate(data),
@@ -183,6 +193,14 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default="none",
     help="val_mh — веса лент train p_val/p_train по корзинам (длина ленты, длина истории).",
 )
+@click.option("--pt-scores", default=None, help="Скор предобученной модели на вход кандидатам, например pt/<run>.")
+@click.option("--feed-rel", is_flag=True, help="Признаки кандидата относительно соседей по ленте (z и отставание).")
+@click.option(
+    "--zone",
+    type=click.Choice(["all", "long", "active"]),
+    default="all",
+    help="Эксперт зоны: учиться только на лентах зоны, лучший шаг — по val этой зоны (обычно вместе с --init).",
+)
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -204,6 +222,8 @@ def main(
     cat_tokens,
     half,
     score_train,
+    zone,
+    feed_rel,
     covis,
     ema,
     tab,
@@ -221,6 +241,7 @@ def main(
     nan_flags,
     f4_dropout,
     feed_weights,
+    pt_scores,
 ):
     prep = get_prep(
         dict(
@@ -230,6 +251,7 @@ def main(
             tab_transform=tab_transform,
             nan_flags=nan_flags,
             f4_dropout=f4_dropout,
+            pt_scores=pt_scores,
         )
     )
     hist_views = tuple(v for v in hist_views.split(",") if v)
@@ -261,6 +283,8 @@ def main(
         kd_weight=kd_weight,
         kd_every=kd_every,
         init=str(init_from) if init_from else None,
+        zone=zone,
+        feed_rel=feed_rel,
         item_ids=item_ids,
         id_dropout=id_dropout,
         hist_views=list(hist_views),
@@ -287,8 +311,13 @@ def main(
 
     model = build_model(cfg).to(device)
     if init_from:  # продолжение: стартуем с сохранённых (EMA-)весов, расписание lr — заново
-        model.load_state_dict(torch.load(init_from, weights_only=True)["model"])
-        logger.info(f"веса загружены из {init_from}")
+        # Совпадающие по имени и форме веса; остальные (например, вход признаков после предобучения без covis/tab)
+        # остаются случайными. Для продолжения того же прогона совпадает всё.
+        src, own = torch.load(init_from, weights_only=True)["model"], model.state_dict()
+        same = {k: v for k, v in src.items() if k in own and own[k].shape == v.shape}
+        model.load_state_dict(same, strict=False)
+        skipped = sorted(k for k in own if k not in same)
+        logger.info(f"веса загружены из {init_from}: {len(same)}/{len(own)} тензоров; заново: {skipped or 'нет'}")
     ema_model = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(ema)) if ema else None
     eval_model = ema_model.module if ema_model is not None else model
     loss_fn = LOSSES[loss_name]
@@ -299,7 +328,11 @@ def main(
         {"params": [p for n, p in model.named_parameters() if n.startswith("id_emb")], "weight_decay": 0.0},
     ]
     opt = torch.optim.AdamW([g for g in groups if g["params"]], lr=lr)
-    dl = loader(train, batch, workers, shuffle=True)
+    train_idx = zone_feeds(train, zone, hist_len)
+    val_zone = zone_feeds(val, zone, hist_len)
+    if train_idx is not None:
+        logger.info(f"зона {zone}: {len(train_idx):,} лент train, {len(val_zone):,} лент val")
+    dl = loader(train, batch, workers, shuffle=True, idx=train_idx)
     kd_iter = None
     if distill:  # ленты test с мягкими целями учителя; меток test не видим
         kd_data = FeedData(
@@ -348,6 +381,10 @@ def main(
                 run_loss = 0.0
             if i % eval_every == 0 or i == len(dl):
                 m, s = val_metrics(eval_model, val, 256, workers, device)
+                if val_zone is not None:  # выбор шага — по своей зоне; общий NDCG пишем отдельно
+                    zm = np.isin(np.repeat(np.arange(len(val)), np.diff(val.m_off)), val_zone)
+                    fid = np.repeat(val.feed_id, np.diff(val.m_off))
+                    m = {**m, "ndcg_all": m["ndcg"], "ndcg": ndcg(fid[zm], val.target[zm], s[zm])}
                 history.append({"epoch": epoch + 1, "step": step, **m})
                 logger.info(f"val: эпоха {epoch + 1} шаг {i}: ndcg {m['ndcg']:.4f} (лучший {max(best, m['ndcg']):.4f})")
                 if m["ndcg"] > best:
