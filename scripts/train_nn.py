@@ -24,6 +24,7 @@ from avito_cup.models.nn_ranker import (
     Collate,
     FeedData,
     FeedDataset,
+    PosTower,
     build_model,
     distill_loss,
     get_prep,
@@ -201,6 +202,12 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default="all",
     help="Эксперт зоны: учиться только на лентах зоны, лучший шаг — по val этой зоны (обычно вместе с --init).",
 )
+@click.option(
+    "--pos-tower",
+    type=float,
+    default=None,
+    help="Башня позиции прода на обучении (логит pos + до конца ленты); значение — доля лент без башни.",
+)
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -242,6 +249,7 @@ def main(
     f4_dropout,
     feed_weights,
     pt_scores,
+    pos_tower,
 ):
     prep = get_prep(
         dict(
@@ -290,6 +298,7 @@ def main(
         hist_views=list(hist_views),
         prep=prep,
         feed_weights=feed_weights,
+        pos_tower=pos_tower,
     )
 
     t = time.time()
@@ -308,6 +317,10 @@ def main(
     logger.info(f"данные: train {len(train):,} лент, val {len(val):,} лент, {time.time() - t:.0f} с")
     if feed_weights == "val_mh":
         train.w = shape_weights(train, val)
+    tower = None
+    if pos_tower is not None:  # только train: у val/test позиций нет (случайный порядок)
+        train.load_positions(train_list)
+        tower = PosTower(pos_tower).to(device)
 
     model = build_model(cfg).to(device)
     if init_from:  # продолжение: стартуем с сохранённых (EMA-)весов, расписание lr — заново
@@ -327,6 +340,8 @@ def main(
         {"params": [p for n, p in model.named_parameters() if not n.startswith("id_emb")], "weight_decay": 0.01},
         {"params": [p for n, p in model.named_parameters() if n.startswith("id_emb")], "weight_decay": 0.0},
     ]
+    if tower is not None:
+        groups.append({"params": list(tower.parameters()), "weight_decay": 0.0})
     opt = torch.optim.AdamW([g for g in groups if g["params"]], lr=lr)
     train_idx = zone_feeds(train, zone, hist_len)
     val_zone = zone_feeds(val, zone, hist_len)
@@ -359,6 +374,8 @@ def main(
             b = to_device(b, device)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 scores = model(b)
+            if tower is not None:
+                scores = scores + tower(b)
             loss = loss_fn(scores, b["target"], b["c_mask"], **({"w": b["w"]} if "w" in b else {}))
             if kd_iter is not None and i % kd_every == 0:
                 kb = next(kd_iter)
@@ -395,6 +412,10 @@ def main(
         {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": best_scores}
     ).write_parquet(out_dir / "val_scores.parquet")
     metrics = {"ndcg": best, "params": n_params, "history": history}
+    if tower is not None:  # выученное смещение прода — для отчёта
+        torch.save(tower.state_dict(), out_dir / "pos_tower.pt")
+        pw, rw = tower.pos.weight.detach().cpu().squeeze(1), tower.rpos.weight.detach().cpu().squeeze(1)
+        logger.info(f"башня: pos 0/10/100/299 {pw[[0, 10, 100, 299]].tolist()}, до конца 0..4 {rw[:5].tolist()}")
     log_experiment(run, cfg, metrics, notes)
     logger.info(f"лучший val NDCG {best:.4f}")
 

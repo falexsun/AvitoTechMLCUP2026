@@ -383,6 +383,19 @@ class FeedData:
             setattr(self, k, h.get(k))
         self.w = None  # веса лент для лосса (train_nn --feed-weights)
         self.c_ps = self._load_pt_scores(prep["pt_scores"], split) if prep["pt_scores"] else None
+        self.c_pos = self.c_rpos = None  # позиция в продовой выдаче (только train), см. load_positions
+
+    def load_positions(self, files) -> None:
+        """Позиция кандидата в продовой выдаче (колонка pos, есть только в train; порядок списка перемешан) и
+        расстояние до конца ленты (max pos ленты − pos): лента в логе обрывается на клике, последние ряды
+        кликаются в ~20% случаев. Для башни позиции в train_nn --pos-tower."""
+        pos = pl.read_parquet(files, columns=["pos"])["pos"]
+        last = pos.list.max().to_numpy().astype(np.int64)
+        p = pos.explode().to_numpy().astype(np.int64)
+        if len(p) != self.m_off[-1]:
+            raise ValueError("длина pos не совпадает с числом кандидатов")
+        self.c_pos = np.clip(p, 0, POS_MAX - 1).astype(np.int16)
+        self.c_rpos = np.clip(np.repeat(last, np.diff(self.m_off)) - p, 0, RPOS_MAX - 1).astype(np.int16)
 
     def _load_tab(self, version: str, split: str, files) -> np.ndarray:
         """Табличные признаки кандидатов из кэша CatBoost (тот же порядок строк), стандартизованные, float16.
@@ -557,6 +570,31 @@ def _tab_rows(d, rows: np.ndarray) -> np.ndarray:
 
 H_EXTRA = N_TYPES + 3  # маска типов, log1p(число событий), позиции самого свежего и самого старого
 HIST_POS_MAX = 256  # позиции событий истории < 256
+POS_MAX = 300  # позиции в продовой выдаче train: 0..299
+RPOS_MAX = 64  # расстояние до конца ленты: дальше 63 — одна корзина
+
+
+class PosTower(nn.Module):
+    """«Мелкая башня» позиции (YouTube 2019, PAL): логит смещения прода b(pos) + b(до конца ленты).
+
+    Только на обучении складывается со скором модели: смещение выдачи уходит сюда, основной скор учит предпочтения.
+    На val/test (случайный порядок) башни нет. drop — доля лент без башни (чтобы модель не переложила на неё всё).
+    """
+
+    def __init__(self, drop: float = 0.1):
+        super().__init__()
+        self.pos = nn.Embedding(POS_MAX, 1)
+        self.rpos = nn.Embedding(RPOS_MAX, 1)
+        nn.init.zeros_(self.pos.weight)
+        nn.init.zeros_(self.rpos.weight)
+        self.drop = drop
+
+    def forward(self, b) -> torch.Tensor:
+        out = (self.pos(b["c_pos"]) + self.rpos(b["c_rpos"])).squeeze(-1)
+        if self.drop > 0:
+            keep = torch.rand(out.shape[0], 1, device=out.device) >= self.drop
+            out = out * keep
+        return out
 
 
 def _hist_extra(d, rows: np.ndarray) -> np.ndarray:
@@ -637,6 +675,14 @@ class Collate:
             ),
             **({"w": torch.from_numpy(d.w[ids])} if d.w is not None else {}),
             **({"c_ps": pad((b, mm), d.c_ps[c_rows], c_b, c_p, np.float32)} if d.c_ps is not None else {}),
+            **(
+                {
+                    "c_pos": pad((b, mm), d.c_pos[c_rows], c_b, c_p, np.int64),
+                    "c_rpos": pad((b, mm), d.c_rpos[c_rows], c_b, c_p, np.int64),
+                }
+                if d.c_pos is not None
+                else {}
+            ),
             **(
                 {
                     "c_hid": pad((b, mm, 2), hash_ids(d.item_id[c_rows]), c_b, c_p, np.int64),
