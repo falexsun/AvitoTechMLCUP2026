@@ -195,6 +195,7 @@ def rescore_model(model_dir: str, workers: int) -> None:
     help="val_mh — веса лент train p_val/p_train по корзинам (длина ленты, длина истории).",
 )
 @click.option("--pt-scores", default=None, help="Скор предобученной модели на вход кандидатам, например pt/<run>.")
+@click.option("--pop", default=None, help="Популярность у других пользователей периода на вход, например pop/v1.")
 @click.option("--feed-rel", is_flag=True, help="Признаки кандидата относительно соседей по ленте (z и отставание).")
 @click.option(
     "--zone",
@@ -250,6 +251,7 @@ def main(
     feed_weights,
     pt_scores,
     pos_tower,
+    pop,
 ):
     prep = get_prep(
         dict(
@@ -260,6 +262,7 @@ def main(
             nan_flags=nan_flags,
             f4_dropout=f4_dropout,
             pt_scores=pt_scores,
+            pop=pop,
         )
     )
     hist_views = tuple(v for v in hist_views.split(",") if v)

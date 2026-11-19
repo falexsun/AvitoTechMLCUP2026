@@ -55,7 +55,7 @@ _HASH_B = np.array([0x165667B1, 0x27D4EB2F], dtype=np.uint64)
 #   pt_scores    — скор предобученной модели «следующий контакт» как вход кандидата (CACHE_DIR/<имя>/<сплит>.parquet,
 #                  считает scripts/pretrain_scores.py); на вход — z-оценка внутри ленты и отставание от лучшего
 PREP_DEFAULTS = dict(
-    dedup=False, stream_pos=False, clean_codes=False, tab_transform="std", nan_flags=False, f4_dropout=0.0,
+    dedup=False, stream_pos=False, clean_codes=False, tab_transform="std", nan_flags=False, f4_dropout=0.0, pop=None,
     pt_scores=None,
 )  # fmt: skip
 TRAIN_ONLY_SOURCES = (28, 30)
@@ -383,6 +383,7 @@ class FeedData:
             setattr(self, k, h.get(k))
         self.w = None  # веса лент для лосса (train_nn --feed-weights)
         self.c_ps = self._load_pt_scores(prep["pt_scores"], split) if prep["pt_scores"] else None
+        self.c_pop = self._load_pop(prep["pop"], split) if prep["pop"] else None
         self.c_pos = self.c_rpos = None  # позиция в продовой выдаче (только train), см. load_positions
 
     def load_positions(self, files) -> None:
@@ -472,6 +473,17 @@ class FeedData:
         if soft.null_count():
             raise ValueError(f"нет скоров учителя для {soft.null_count():,} кандидатов")
         self.soft = soft.to_numpy().astype(np.float32)
+
+    def _load_pop(self, name: str, split: str) -> np.ndarray:
+        """Популярность у других пользователей периода (scripts/build_pop.py): (кандидаты, len(POP_FEATS))."""
+        keys = pl.DataFrame({"feed_id": np.repeat(self.feed_id, np.diff(self.m_off)), "item_id": self.item_id})
+        sc = pl.read_parquet(CACHE_DIR / name / f"{split}.parquet").with_columns(
+            pl.col("feed_id").cast(keys["feed_id"].dtype), pl.col("item_id").cast(keys["item_id"].dtype)
+        )
+        out = keys.join(sc, on=["feed_id", "item_id"], how="left")
+        if out["pop_any"].null_count():
+            raise ValueError(f"{name}/{split}: нет популярности для {out['pop_any'].null_count():,} кандидатов")
+        return out.select(POP_FEATS).to_numpy().astype(np.float32)
 
     def _load_pt_scores(self, name: str, split: str) -> np.ndarray:
         """Скор предобученной модели в порядке кандидатов лент (нет скора — ошибка: считается по всем лентам)."""
@@ -570,6 +582,7 @@ def _tab_rows(d, rows: np.ndarray) -> np.ndarray:
 
 H_EXTRA = N_TYPES + 3  # маска типов, log1p(число событий), позиции самого свежего и самого старого
 HIST_POS_MAX = 256  # позиции событий истории < 256
+POP_FEATS = ["pop_act", "pop_view", "pop_any"]  # scripts/build_pop.py
 POS_MAX = 300  # позиции в продовой выдаче train: 0..299
 RPOS_MAX = 64  # расстояние до конца ленты: дальше 63 — одна корзина
 
@@ -675,6 +688,11 @@ class Collate:
             ),
             **({"w": torch.from_numpy(d.w[ids])} if d.w is not None else {}),
             **({"c_ps": pad((b, mm), d.c_ps[c_rows], c_b, c_p, np.float32)} if d.c_ps is not None else {}),
+            **(
+                {"c_pop": pad((b, mm, len(POP_FEATS)), d.c_pop[c_rows], c_b, c_p, np.float32)}
+                if d.c_pop is not None
+                else {}
+            ),
             **(
                 {
                     "c_pos": pad((b, mm), d.c_pos[c_rows], c_b, c_p, np.int64),
@@ -782,6 +800,9 @@ class HistoryRanker(nn.Module):
         self.feed_rel = feed_rel
         if self.prep["pt_scores"]:  # скор предобученной модели: z-оценка внутри ленты и отставание от лучшего
             self.ps = nn.Sequential(nn.Linear(2, dim), nn.GELU(), nn.Linear(dim, dim))
+        if self.prep["pop"]:  # популярность: сами значения (плотность выборки как в test) + относительно ленты
+            k = len(POP_FEATS)
+            self.pop = nn.Sequential(nn.Linear(3 * k, dim), nn.GELU(), nn.Linear(dim, dim))
         if feed_rel:  # «кандидат относительно соседей по ленте»: z-оценка и отставание от лучшего, по каждому признаку
             n_base = len(F_COLS) + 4 + (len(COVIS_NN) if covis else 0) + (n_tab if tab else 0)
             self.rel = nn.Sequential(nn.Linear(2 * n_base, dim), nn.GELU(), nn.Linear(dim, dim))
@@ -823,6 +844,9 @@ class HistoryRanker(nn.Module):
             x = x + self.tab(b["c_tab"])
         if "c_ps" in b:
             x = x + self.ps(feed_relative(b["c_ps"][..., None], b["c_mask"]))
+        if "c_pop" in b:
+            p = b["c_pop"]
+            x = x + self.pop(torch.cat([p, feed_relative(p, b["c_mask"])], -1))
         if self.feed_rel:
             base = [c_f, torch.stack([s_user, s_max, s_mean, s_r20], -1)]
             base += [b[k] for k in ("c_cv", "c_tab") if k in b]
