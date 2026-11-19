@@ -18,7 +18,16 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
 from avito_cup.data import impression_files
 from avito_cup.metrics import evaluate
-from avito_cup.models.nn_ranker import HIST_LEN, LOSSES, Collate, FeedData, FeedDataset, HistoryRanker, distill_loss
+from avito_cup.models.nn_ranker import (
+    HIST_LEN,
+    LOSSES,
+    Collate,
+    FeedData,
+    FeedDataset,
+    build_model,
+    distill_loss,
+    get_prep,
+)
 from avito_cup.paths import MODELS_DIR, SUBMISSIONS_DIR
 from avito_cup.submission import save_submission
 from avito_cup.utils import log_experiment, run_name, seed_everything
@@ -28,6 +37,29 @@ def pick(files, n):
     if not n or n >= len(files):
         return files
     return [files[i] for i in np.linspace(0, len(files) - 1, n).round().astype(int)]
+
+
+M_BINS = [0, 10, 20, 30, 50, 75, 100, 150, 200, 10**6]
+H_BINS = [0, 1, 16, 64, 128, 256, 257]
+
+
+def shape_weights(train: FeedData, val: FeedData, clip: float = 10.0) -> np.ndarray:
+    """Веса лент train p_val / p_train по корзинам (длина ленты, длина истории до свёртки); среднее = 1."""
+
+    def hist2(d):
+        m = np.digitize(np.diff(d.m_off), M_BINS) - 1
+        h = np.digitize(d.h_len_raw, H_BINS) - 1
+        k = m * (len(H_BINS) - 1) + h
+        return k, np.bincount(k, minlength=(len(M_BINS) - 1) * (len(H_BINS) - 1)) / len(k)
+
+    k, p_tr = hist2(train)
+    _, p_va = hist2(val)
+    ratio = np.where(p_tr > 0, (p_va + 1e-4) / np.maximum(p_tr, 1e-12), 1.0)
+    w = np.clip(ratio[k], 1 / clip, clip)
+    w = (w / w.mean()).astype(np.float32)
+    ess = w.sum() ** 2 / (w**2).sum() / len(w)
+    logger.info(f"веса лент: min {w.min():.2f}, max {w.max():.2f}, эффективная доля выборки {ess:.2f}")
+    return w
 
 
 def loader(data: FeedData, batch: int, workers: int, shuffle: bool):
@@ -76,25 +108,15 @@ def rescore_model(model_dir: str, workers: int) -> None:
     c = ckpt["cfg"]
     hl, ct, cv = c.get("hist_len", HIST_LEN), c.get("cat_tokens", False), c.get("covis")
     tb, ts, ii = c.get("tab"), c.get("tab_stats"), c.get("item_ids", False)
-    hv = tuple(c.get("hist_views", ()))
-    model = HistoryRanker(
-        dim=c["dim"],
-        layers=c["layers"],
-        dropout=c["dropout"],
-        hist_len=hl,
-        cat_tokens=ct,
-        covis=bool(cv),
-        tab=bool(tb),
-        item_ids=ii,
-        hist_views=hv,
-    ).to(device)
+    pp = c.get("prep")
+    model = build_model(c).to(device)
     model.load_state_dict(ckpt["model"])
-    val = FeedData(impression_files("val"), "val", hl, ct, cv, tb, ts, item_ids=ii)
+    val = FeedData(impression_files("val"), "val", hl, ct, cv, tb, ts, item_ids=ii, prep=pp)
     m, s = val_metrics(model, val, 256, workers, device)
     logger.info(f"{out_dir.name}: val ndcg {m['ndcg']:.4f}")
     rows = {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "val_scores.parquet")
-    test = FeedData(impression_files("test"), "test", hl, ct, cv, tb, ts, item_ids=ii)
+    test = FeedData(impression_files("test"), "test", hl, ct, cv, tb, ts, item_ids=ii, prep=pp)
     s = predict(model, test, 256, workers, device)
     rows = {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
     pl.DataFrame(rows).write_parquet(out_dir / "test_scores.parquet")
@@ -149,6 +171,18 @@ def rescore_model(model_dir: str, workers: int) -> None:
 @click.option("--item-ids", is_flag=True, help="Обучаемые ID-эмбеддинги объявлений (хеширование item_id).")
 @click.option("--id-dropout", type=float, default=0.2, help="Доля объявлений без ID на обучении.")
 @click.option("--hist-views", default="", help="Доп. взгляды на историю через запятую: act, recent32, ...")
+@click.option("--hist-dedup", is_flag=True, help="Свёртка истории по item_id (маска типов, число событий).")
+@click.option("--stream-pos", is_flag=True, help="Позиция события внутри потока просмотров / действий.")
+@click.option("--clean-codes", is_flag=True, help="Коды, которые есть только в train, -> 0.")
+@click.option("--tab-transform", type=click.Choice(["std", "rankgauss"]), default="std")
+@click.option("--nan-flags", is_flag=True, help="Флаги пропусков табличных признаков.")
+@click.option("--f4-dropout", type=float, default=0.0, help="Доля лент train с обнулённым f4.")
+@click.option(
+    "--feed-weights",
+    type=click.Choice(["none", "val_mh"]),
+    default="none",
+    help="val_mh — веса лент train p_val/p_train по корзинам (длина ленты, длина истории).",
+)
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -180,7 +214,24 @@ def main(
     item_ids,
     id_dropout,
     hist_views,
+    hist_dedup,
+    stream_pos,
+    clean_codes,
+    tab_transform,
+    nan_flags,
+    f4_dropout,
+    feed_weights,
 ):
+    prep = get_prep(
+        dict(
+            dedup=hist_dedup,
+            stream_pos=stream_pos,
+            clean_codes=clean_codes,
+            tab_transform=tab_transform,
+            nan_flags=nan_flags,
+            f4_dropout=f4_dropout,
+        )
+    )
     hist_views = tuple(v for v in hist_views.split(",") if v)
     if rescore:
         return rescore_model(rescore, workers)
@@ -213,6 +264,8 @@ def main(
         item_ids=item_ids,
         id_dropout=id_dropout,
         hist_views=list(hist_views),
+        prep=prep,
+        feed_weights=feed_weights,
     )
 
     t = time.time()
@@ -223,23 +276,16 @@ def main(
         train_list = [f for f in all_train if f.name not in names]
     else:
         train_list = pick(all_train, train_files)
-    train = FeedData(train_list, "train", hist_len, cat_tokens, covis, tab, item_ids=item_ids)
+    train = FeedData(train_list, "train", hist_len, cat_tokens, covis, tab, item_ids=item_ids, prep=prep)
     cfg["tab_stats"] = train.tab_stats  # стандартизация табличных признаков — по train, для val/test те же
-    val = FeedData(impression_files("val"), "val", hist_len, cat_tokens, covis, tab, train.tab_stats, item_ids)
+    val = FeedData(
+        impression_files("val"), "val", hist_len, cat_tokens, covis, tab, train.tab_stats, item_ids, prep=prep
+    )
     logger.info(f"данные: train {len(train):,} лент, val {len(val):,} лент, {time.time() - t:.0f} с")
+    if feed_weights == "val_mh":
+        train.w = shape_weights(train, val)
 
-    model = HistoryRanker(
-        dim=dim,
-        layers=layers,
-        dropout=dropout,
-        hist_len=hist_len,
-        cat_tokens=cat_tokens,
-        covis=bool(covis),
-        tab=bool(tab),
-        item_ids=item_ids,
-        id_dropout=id_dropout,
-        hist_views=hist_views,
-    ).to(device)
+    model = build_model(cfg).to(device)
     if init_from:  # продолжение: стартуем с сохранённых (EMA-)весов, расписание lr — заново
         model.load_state_dict(torch.load(init_from, weights_only=True)["model"])
         logger.info(f"веса загружены из {init_from}")
@@ -257,7 +303,7 @@ def main(
     kd_iter = None
     if distill:  # ленты test с мягкими целями учителя; меток test не видим
         kd_data = FeedData(
-            impression_files("test"), "test", hist_len, cat_tokens, covis, tab, train.tab_stats, item_ids
+            impression_files("test"), "test", hist_len, cat_tokens, covis, tab, train.tab_stats, item_ids, prep=prep
         )
         kd_data.set_soft_targets(distill)
         kd_loader = loader(kd_data, batch, 2, shuffle=True)
@@ -280,7 +326,7 @@ def main(
             b = to_device(b, device)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 scores = model(b)
-            loss = loss_fn(scores, b["target"], b["c_mask"])
+            loss = loss_fn(scores, b["target"], b["c_mask"], **({"w": b["w"]} if "w" in b else {}))
             if kd_iter is not None and i % kd_every == 0:
                 kb = next(kd_iter)
                 kb.pop("rows")
@@ -318,7 +364,9 @@ def main(
     if do_predict:
         model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
         del train
-        test = FeedData(impression_files("test"), "test", hist_len, cat_tokens, covis, tab, cfg["tab_stats"], item_ids)
+        test = FeedData(
+            impression_files("test"), "test", hist_len, cat_tokens, covis, tab, cfg["tab_stats"], item_ids, prep=prep
+        )
         s = predict(model, test, 256, workers, device)
         sub = pl.DataFrame(
             {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
@@ -332,7 +380,7 @@ def main(
         parts = []
         for i in range(0, len(cache_set), 64):
             part = FeedData(
-                cache_set[i : i + 64], "train", hist_len, cat_tokens, covis, tab, cfg["tab_stats"], item_ids
+                cache_set[i : i + 64], "train", hist_len, cat_tokens, covis, tab, cfg["tab_stats"], item_ids, prep=prep
             )
             s = predict(model, part, 256, workers, device)
             rows = {"feed_id": np.repeat(part.feed_id, np.diff(part.m_off)), "item_id": part.item_id, "score": s}

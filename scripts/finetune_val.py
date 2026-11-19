@@ -18,24 +18,12 @@ from loguru import logger
 
 from avito_cup.data import impression_files
 from avito_cup.metrics import ndcg_per_feed
-from avito_cup.models.nn_ranker import HIST_LEN, LOSSES, Collate, FeedData, FeedDataset, HistoryRanker
+from avito_cup.models.nn_ranker import HIST_LEN, LOSSES, Collate, FeedData, FeedDataset, build_model
 from avito_cup.utils import log_experiment
 
 
 def build(cfg, device):
-    model = HistoryRanker(
-        dim=cfg["dim"],
-        layers=cfg["layers"],
-        dropout=cfg["dropout"],
-        hist_len=cfg.get("hist_len", HIST_LEN),
-        cat_tokens=cfg.get("cat_tokens", False),
-        covis=bool(cfg.get("covis")),
-        tab=bool(cfg.get("tab")),
-        item_ids=cfg.get("item_ids", False),
-        id_dropout=cfg.get("id_dropout", 0.2),
-        hist_views=tuple(cfg.get("hist_views", ())),
-    )
-    return model.to(device)
+    return build_model(cfg).to(device)
 
 
 def data(split, cfg):
@@ -48,6 +36,7 @@ def data(split, cfg):
         cfg.get("tab"),
         cfg.get("tab_stats"),
         item_ids=cfg.get("item_ids", False),
+        prep=cfg.get("prep"),
     )
 
 

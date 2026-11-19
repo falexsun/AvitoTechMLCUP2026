@@ -9,6 +9,7 @@ hist_views — дополнительные «взгляды» кандидат�
 событий): "act" — только действия (не просмотры), "recentN" — только N самых свежих событий.
 """
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -42,12 +43,255 @@ ID_BUCKETS = 1 << 23  # строк в таблице ID-эмбеддингов
 ID_DIM = 32
 _HASH_A = np.array([0x9E3779B1, 0x85EBCA77], dtype=np.uint64)  # два мультипликативных хеша
 _HASH_B = np.array([0x165667B1, 0x27D4EB2F], dtype=np.uint64)
+# Предобработка (prep), всё выключено по умолчанию:
+#   dedup        — свёртка истории по item_id: один токен на объявление (типы событий битовой маской, число событий,
+#                  позиции самого свежего и самого старого); 25% объявлений истории повторяются, 80% повторов — разные типы
+#   stream_pos   — позиция события внутри своего потока (просмотры / действия) вместо общего индекса: история —
+#                  склейка ~100 последних просмотров и действий, общий индекс у разных пользователей значит разное
+#   clean_codes  — коды, которые есть только в train (категории истории 1, источники 28 и 30) -> 0 («неизвестно»)
+#   tab_transform — "std" (mean/std) или "rankgauss" (квантили train -> нормальное распределение)
+#   nan_flags    — флаги пропусков табличных признаков (по одному на группу признаков с одинаковым шаблоном NaN)
+#   f4_dropout   — доля лент train, у которых f4 обнуляется (связь f4 с таргетом в train и val разная)
+PREP_DEFAULTS = dict(
+    dedup=False, stream_pos=False, clean_codes=False, tab_transform="std", nan_flags=False, f4_dropout=0.0
+)
+TRAIN_ONLY_SOURCES = (28, 30)
+TRAIN_ONLY_HIST_CATS = (1,)
+RG_LEVELS = 1001  # квантилей для rank-gauss
+
+
+def get_prep(prep: dict | None) -> dict:
+    return {**PREP_DEFAULTS, **(prep or {})}
 
 
 def hash_ids(item_id: np.ndarray) -> np.ndarray:
     """item_id -> (n, 2) индексы строк таблицы ID-эмбеддингов."""
     x = item_id.astype(np.uint64)[:, None]
     return (((x * _HASH_A + _HASH_B) & np.uint64(0xFFFFFFFF)) >> np.uint64(32 - 23)).astype(np.int64)
+
+
+def dedup_history(h_off: np.ndarray, item: np.ndarray, typ: np.ndarray, chunk: int = 1 << 16, workers: int = 1):
+    """Свёртка событий истории по (лента, item_id). item_id = 0 (неизвестен) не сворачивается.
+
+    Возвращает: rows — индексы представителей (самое свежее событие объявления) в исходных плоских массивах,
+    упорядоченные по ленте и позиции; new_off; bits — маска типов событий (uint16); cnt — число событий;
+    first/last — позиции самого свежего и самого старого события в исходной истории.
+    """
+    h_off = np.asarray(h_off, dtype=np.int64)
+    n = len(h_off) - 1
+    counts = np.zeros(n, dtype=np.int64)
+
+    def one(s):  # куски лент независимы; сортировки numpy отпускают GIL — куски идут в потоках
+        e = min(s + chunk, n)
+        lo, hi = int(h_off[s]), int(h_off[e])
+        if hi == lo:
+            return None
+        lens = np.diff(h_off[s : e + 1])
+        f = np.repeat(np.arange(e - s), lens)
+        p = np.arange(hi - lo) - np.repeat(h_off[s:e] - lo, lens)
+        it = item[lo:hi].astype(np.int64)
+        it = np.where(it > 0, it, -(np.arange(hi - lo, dtype=np.int64) + 1))
+        order = np.lexsort((p, it, f))
+        fo, io = f[order], it[order]
+        st = np.flatnonzero(np.r_[True, (fo[1:] != fo[:-1]) | (io[1:] != io[:-1])])
+        rep = order[st]
+        b = np.bitwise_or.reduceat(np.left_shift(1, typ[lo:hi][order].astype(np.int32)), st)
+        c = np.diff(np.r_[st, len(order)])
+        la = np.maximum.reduceat(p[order], st)
+        o2 = np.lexsort((p[rep], f[rep]))
+        rep, b, c, la = rep[o2], b[o2], c[o2], la[o2]
+        counts[s:e] = np.bincount(f[rep], minlength=e - s)
+        return (
+            rep + lo,
+            b.astype(np.uint16),
+            np.minimum(c, 255).astype(np.uint8),
+            p[rep].astype(np.uint8),
+            la.astype(np.uint8),
+        )
+
+    starts = range(0, n, chunk)
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(workers) as ex:
+            res = [r for r in ex.map(one, starts) if r is not None]
+    else:
+        res = [r for r in map(one, starts) if r is not None]
+    rows, bits, cnt, first, last = (list(x) for x in zip(*res, strict=True)) if res else ([], [], [], [], [])
+    cat = lambda xs, dt: np.concatenate(xs) if xs else np.zeros(0, dt)  # noqa: E731
+    new_off = np.r_[0, np.cumsum(counts)].astype(np.int64)
+    return (
+        cat(rows, np.int64),
+        new_off,
+        cat(bits, np.uint16),
+        cat(cnt, np.uint8),
+        cat(first, np.uint8),
+        cat(last, np.uint8),
+    )
+
+
+def stream_positions(h_off: np.ndarray, is_act: np.ndarray) -> np.ndarray:
+    """Номер события внутри своего потока (просмотры / действия) в ленте, от свежих к старым."""
+    lens = np.diff(h_off)
+    a = is_act.astype(np.int64)
+    excl = np.cumsum(a) - a  # действий до события (по всем лентам)
+    base = np.repeat(excl[h_off[:-1][lens > 0]], lens[lens > 0])
+    act_rank = excl - base
+    p = np.arange(len(a)) - np.repeat(h_off[:-1], lens)
+    return np.where(is_act, act_rank, p - act_rank).astype(np.uint8)  # позиции < 256
+
+
+def _rankgauss_tables(q: np.ndarray):
+    """Квантили (RG_LEVELS, F) -> для каждого признака (уникальные значения, средний уровень)."""
+    from scipy.special import ndtri
+
+    levels = np.linspace(0, 1, q.shape[0])
+    out = []
+    for j in range(q.shape[1]):
+        col = q[:, j]
+        if np.isnan(col).all():
+            out.append((np.zeros(1), np.zeros(1)))
+            continue
+        xp, inv = np.unique(col, return_inverse=True)
+        fp = np.bincount(inv, levels) / np.bincount(inv)
+        out.append((xp, ndtri(np.clip(fp, 1e-3, 1 - 1e-3))))
+    return out
+
+
+HIST_ARRAYS = [
+    "h_off", "h_idx", "h_cat", "h_type", "h_src", "h_item", "h_len_raw",
+    "h_bits", "h_cnt", "h_first", "h_last", "h_spos", "h_stream",
+]  # fmt: skip
+HIST_CACHE_VERSION = 1
+
+
+def process_history(h_off: np.ndarray, raw: dict, prep: dict, item_ids: bool, workers: int = 16) -> dict:
+    """Плоские сырые массивы истории (уже обрезанные до hist_len) -> массивы модели с учётом prep."""
+    out = {
+        "h_off": h_off,
+        "h_idx": raw["h_idx"],
+        "h_cat": np.clip(raw["h_cat"], 0, N_CATS - 1).astype(np.int16),
+        "h_type": np.clip(raw["h_type"], 0, N_TYPES - 1).astype(np.int8),
+        "h_src": np.clip(raw["h_src"], 0, N_SOURCES - 1).astype(np.int8),
+        "h_item": raw["h_item"],
+        "h_len_raw": np.diff(h_off).astype(np.int16),  # длина истории до свёртки (для весов лент)
+    }
+    if prep["clean_codes"]:
+        out["h_cat"][np.isin(out["h_cat"], TRAIN_ONLY_HIST_CATS)] = 0
+        out["h_src"][np.isin(out["h_src"], TRAIN_ONLY_SOURCES)] = 0
+    if prep["dedup"]:
+        rows, out["h_off"], out["h_bits"], out["h_cnt"], out["h_first"], out["h_last"] = dedup_history(
+            h_off, out["h_item"], out["h_type"], workers=workers
+        )
+        for k in ("h_idx", "h_cat", "h_type", "h_src"):
+            out[k] = out[k][rows]
+        out["h_item"] = out["h_item"][rows] if item_ids else None
+    elif not item_ids:
+        out["h_item"] = None
+    if prep["stream_pos"]:
+        if "h_bits" in out:  # объявление с любым действием — в потоке действий
+            is_act = (out["h_bits"] & np.uint16(0xFFFF ^ (1 << VIEW_TYPE))) != 0
+        else:
+            is_act = out["h_type"] != VIEW_TYPE
+        out["h_stream"] = is_act.astype(np.int8)
+        out["h_spos"] = stream_positions(out["h_off"], is_act)
+    return out
+
+
+def _history_cache_dir(files, split: str, hist_len: int, prep: dict, item_ids: bool) -> Path:
+    import hashlib
+    import json
+
+    key = {
+        "v": HIST_CACHE_VERSION,
+        "split": split,
+        "files": [Path(f).name for f in files],
+        "hist_len": hist_len,
+        "item_ids": item_ids,
+        **{k: prep[k] for k in ("dedup", "stream_pos", "clean_codes")},
+    }
+    digest = hashlib.md5(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
+    return CACHE_DIR / "hist_cache" / f"{split}_{len(files)}f_{digest}"
+
+
+def build_history_caches(files, split: str, hist_len: int, preps: list, item_ids: bool, group: int = 32) -> None:
+    """Построить кэши истории для нескольких вариантов prep за одно чтение файлов (разбор parquet — самое дорогое).
+
+    Строим по группам файлов (меньше пик памяти), свёртка — в потоках. Уже готовые варианты пропускаем.
+    """
+    import shutil
+    import time
+
+    from loguru import logger
+
+    todo = []
+    for prep in preps:
+        path = _history_cache_dir(files, split, hist_len, prep, item_ids)
+        if not (path / "_SUCCESS").exists() and all(path != p for _, p in todo):
+            todo.append((prep, path))
+    if not todo:
+        return
+    t = time.time()
+    need_hitem = item_ids or any(prep["dedup"] for prep, _ in todo)
+    cols = {
+        "h_idx": ("history__item_id__embedding_idx", np.int32),
+        "h_cat": ("history__category_id", np.int16),
+        "h_type": ("history__event_type", np.int8),
+        "h_src": ("history__event_source", np.int8),
+        **({"h_item": ("history__item_id", np.int32)} if need_hitem else {}),
+    }
+    parts, fids = [[] for _ in todo], []
+    for g in range(0, len(files), group):
+        df = pl.read_parquet(files[g : g + group], columns=["feed_id", *(c for c, _ in cols.values())])
+        df = df.with_columns(pl.col(c).list.head(hist_len) for c, _ in cols.values())
+        fids.append(df["feed_id"].to_numpy())
+        lens = df["history__item_id__embedding_idx"].list.len().to_numpy()
+        off = np.r_[0, np.cumsum(lens)].astype(np.int64)
+        raw = {k: df[c].explode().drop_nulls().to_numpy().astype(dt) for k, (c, dt) in cols.items()}
+        raw.setdefault("h_item", None)
+        del df
+        for pr, (prep, _) in zip(parts, todo, strict=True):  # process_history не меняет raw на месте
+            pr.append(process_history(off, raw, prep, item_ids))
+        logger.info(f"кэш истории {split}: {min(g + group, len(files))}/{len(files)} файлов, {time.time() - t:.0f} с")
+    feed_id = np.concatenate(fids)
+    for pr, (_, path) in zip(parts, todo, strict=True):
+        out = {"feed_id": feed_id}
+        for k in HIST_ARRAYS:
+            if pr[0].get(k) is None:
+                continue
+            if k == "h_off":
+                shift = np.cumsum([0] + [p["h_off"][-1] for p in pr[:-1]])
+                out[k] = np.concatenate(
+                    [pr[0]["h_off"][:1]] + [p["h_off"][1:] + s for p, s in zip(pr, shift, strict=True)]
+                )
+            else:
+                out[k] = np.concatenate([p[k] for p in pr])
+        pr.clear()
+        tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+        tmp.mkdir(parents=True, exist_ok=True)
+        for k, v in out.items():
+            np.save(tmp / f"{k}.npy", v)
+        (tmp / "_SUCCESS").touch()
+        if path.exists():
+            shutil.rmtree(path)
+        tmp.rename(path)
+        del out
+        logger.info(f"кэш истории {split} записан в {path} за {time.time() - t:.0f} с")
+
+
+def load_history_cache(files, split: str, hist_len: int, prep: dict, item_ids: bool) -> dict:
+    """Кэш предобработанной истории (при промахе строится): feed_id и h_off — в память, остальное — memmap."""
+    path = _history_cache_dir(files, split, hist_len, prep, item_ids)
+    if not (path / "_SUCCESS").exists():
+        build_history_caches(files, split, hist_len, [prep], item_ids)
+    res = {}
+    for k in ["feed_id", *HIST_ARRAYS]:
+        f = path / f"{k}.npy"
+        if f.exists():
+            res[k] = np.load(f) if k in ("feed_id", "h_off") else np.load(f, mmap_mode="r")
+    if not item_ids:
+        res.pop("h_item", None)
+    return res
 
 
 class FeedData:
@@ -63,7 +307,20 @@ class FeedData:
         tab: str | None = None,
         tab_stats: dict | None = None,
         item_ids: bool = False,
+        prep: dict | None = None,
     ):
+        self.prep = prep = get_prep(prep)
+        # Предобработанная история (свёртка, позиции по потокам, чистка кодов) кэшируется на диске: считается один
+        # раз на набор файлов и параметры, дальше читается через memmap (страницы общие у воркеров и у прогонов).
+        hist_cached = (prep["dedup"] or prep["stream_pos"] or prep["clean_codes"]) and not cat_tokens
+        need_hitem = item_ids or prep["dedup"]
+        hist_cols = [
+            "history__category_id",
+            "history__event_type",
+            "history__event_source",
+            "history__item_id__embedding_idx",
+            *(["history__item_id"] if need_hitem else []),
+        ]
         cols = [
             "feed_id",
             "user_embedding",
@@ -71,33 +328,22 @@ class FeedData:
             "category_id",
             *F_COLS,
             "item_id__embedding_idx",
-            "history__category_id",
-            "history__event_type",
-            "history__event_source",
-            "history__item_id__embedding_idx",
-            *(["history__item_id"] if item_ids else []),
+            *([] if hist_cached else hist_cols),
         ]
         df = pl.read_parquet(files, columns=cols + (["target"] if split != "test" else []))
         self.cat_tokens = cat_tokens
         if cat_tokens:  # агрегаты по ВСЕЙ истории (до обрезки до hist_len)
             self._build_cat_tokens(df)
-        df = df.with_columns(
-            pl.col(c).list.head(hist_len)
-            for c in [
-                "history__category_id",
-                "history__event_type",
-                "history__event_source",
-                "history__item_id__embedding_idx",
-                *(["history__item_id"] if item_ids else []),
-            ]
-        )
+        if not hist_cached:
+            df = df.with_columns(pl.col(c).list.head(hist_len) for c in hist_cols)
         self.split = split  # компактные типы: на весь train (247 млн кандидатов) это ~10 ГБ вместо ~25
         self.feed_id = df["feed_id"].to_numpy()
         self.user = df["user_embedding"].list.to_array(EMB_DIM).to_numpy().astype(np.int8)
         m = df["item_id"].list.len().to_numpy()
-        h = df["history__item_id__embedding_idx"].list.len().to_numpy()
         self.m_off = np.r_[0, np.cumsum(m)].astype(np.int64)
-        self.h_off = np.r_[0, np.cumsum(h)].astype(np.int64)
+        if not hist_cached:
+            h = df["history__item_id__embedding_idx"].list.len().to_numpy()
+            self.h_off = np.r_[0, np.cumsum(h)].astype(np.int64)
 
         def flat(col, dtype, fill=0):
             s = df[col].explode()
@@ -111,14 +357,28 @@ class FeedData:
         self.c_f = np.stack([flat(c, np.float32) for c in F_COLS], 1)
         self.c_cv = self._load_covis(covis, split) if covis else None
         self.tab_stats = tab_stats
+        self.c_nan, self.n_tab, self.rg = None, len(TAB_FEATURES), None
         self.c_tab = self._load_tab(tab, split, files) if tab else None
         self.soft = None  # мягкие цели учителя (дистилляция), см. set_soft_targets
         self.target = flat("target", np.int8) if split != "test" else None
-        self.h_idx = flat("history__item_id__embedding_idx", np.int32, -1)
-        self.h_cat = np.clip(flat("history__category_id", np.int16), 0, N_CATS - 1)
-        self.h_type = np.clip(flat("history__event_type", np.int8), 0, N_TYPES - 1)
-        self.h_src = np.clip(flat("history__event_source", np.int8), 0, N_SOURCES - 1)
-        self.h_item = flat("history__item_id", np.int32) if item_ids else None
+        if hist_cached:
+            del df
+            h = load_history_cache(files, split, hist_len, prep, item_ids)
+            if not np.array_equal(h.pop("feed_id"), self.feed_id):
+                raise ValueError("порядок лент в кэше истории не совпадает с сырыми данными")
+        else:
+            raw = {
+                "h_idx": flat("history__item_id__embedding_idx", np.int32, -1),
+                "h_cat": flat("history__category_id", np.int16),
+                "h_type": flat("history__event_type", np.int8),
+                "h_src": flat("history__event_source", np.int8),
+                "h_item": flat("history__item_id", np.int32) if need_hitem else None,
+            }
+            del df
+            h = process_history(self.h_off, raw, prep, item_ids)
+        for k in HIST_ARRAYS:
+            setattr(self, k, h.get(k))
+        self.w = None  # веса лент для лосса (train_nn --feed-weights)
 
     def _load_tab(self, version: str, split: str, files) -> np.ndarray:
         """Табличные признаки кандидатов из кэша CatBoost (тот же порядок строк), стандартизованные, float16.
@@ -131,12 +391,38 @@ class FeedData:
             t = pl.read_parquet(CACHE_DIR / version / split / Path(f).name, columns=["item_id", *TAB_FEATURES])
             return t["item_id"].to_numpy(), t.drop("item_id").fill_nan(None).to_numpy().astype(np.float32)
 
+        prep = self.prep
         if self.tab_stats is None:
             sample = np.concatenate([read(f)[1] for f in files[:8]])
             self.tab_stats = {"mean": np.nanmean(sample, 0).tolist(), "std": (np.nanstd(sample, 0) + 1e-6).tolist()}
+            if prep["tab_transform"] == "rankgauss":
+                q = np.nanquantile(sample, np.linspace(0, 1, RG_LEVELS), axis=0)
+                self.tab_stats["quantiles"] = np.nan_to_num(q, nan=0.0).T.tolist()  # (F, RG_LEVELS)
+            if prep["nan_flags"]:  # один флаг на группу признаков с одинаковым шаблоном пропусков
+                miss = np.isnan(sample)
+                groups = {}
+                for j in np.flatnonzero(miss.mean(0) > 1e-3):
+                    groups.setdefault(np.packbits(miss[:, j]).tobytes(), int(j))
+                self.tab_stats["nan_cols"] = sorted(groups.values())
             del sample
         mean = np.array(self.tab_stats["mean"], np.float32)
         std = np.array(self.tab_stats["std"], np.float32)
+        # rank-gauss считается в collate (параллельно в воркерах DataLoader): здесь храним стандартизованные
+        # значения без обрезки и с NaN, а таблицы квантилей переводим в ту же шкалу. На загрузке весь train
+        # поштучный np.interp занимал ~35 минут в один поток.
+        self.rg = None
+        if prep["tab_transform"] == "rankgauss":
+            self.rg = [
+                ((xp - mean[j]) / std[j], fp)
+                for j, (xp, fp) in enumerate(_rankgauss_tables(np.array(self.tab_stats["quantiles"], np.float64).T))
+            ]
+        nan_cols = self.tab_stats.get("nan_cols", []) if prep["nan_flags"] else []
+        if len(nan_cols) > 16:
+            raise ValueError(f"{len(nan_cols)} групп пропусков — не помещаются в uint16")
+        # флаги пропусков — битовой маской (2 байта на кандидата вместо 2 байт на флаг)
+        self.c_nan = np.zeros(self.m_off[-1], dtype=np.uint16) if nan_cols else None
+        self.n_tab = len(TAB_FEATURES) + len(nan_cols)
+        bit = (np.uint16(1) << np.arange(len(nan_cols), dtype=np.uint16)) if nan_cols else None
         out = np.empty((self.m_off[-1], len(TAB_FEATURES)), dtype=np.float16)
         off = 0
         for f in files:
@@ -144,10 +430,16 @@ class FeedData:
             n = len(ids)
             if not np.array_equal(ids, self.item_id[off : off + n]):
                 raise ValueError(f"{f}: порядок кандидатов в кэше {version} не совпадает с сырыми данными")
+            if nan_cols:
+                self.c_nan[off : off + n] = (np.isnan(x[:, nan_cols]) * bit).sum(1, dtype=np.uint16)
             x -= mean
             x /= std
-            np.clip(x, -5, 5, out=x)
-            out[off : off + n] = np.nan_to_num(x, nan=0.0)
+            if self.rg is not None:
+                np.clip(x, -1000, 1000, out=x)  # NaN остаются NaN — заменим на 0 после rank-gauss
+                out[off : off + n] = x
+            else:
+                np.clip(x, -5, 5, out=x)
+                out[off : off + n] = np.nan_to_num(x, nan=0.0)
             off += n
         if off != len(out):
             raise ValueError(f"кэш {version}/{split}: {off:,} строк вместо {len(out):,}")
@@ -233,6 +525,32 @@ def _gather(emb, idx: np.ndarray) -> np.ndarray:
     return out
 
 
+def _tab_rows(d, rows: np.ndarray) -> np.ndarray:
+    x = d.c_tab[rows].astype(np.float32)
+    if d.rg is not None:
+        for j, (xp, fp) in enumerate(d.rg):
+            x[:, j] = np.interp(x[:, j], xp, fp)  # NaN -> NaN
+        x = np.nan_to_num(x, nan=0.0)
+    if d.c_nan is None:
+        return x
+    k = d.n_tab - x.shape[1]
+    flags = ((d.c_nan[rows].astype(np.int32)[:, None] >> np.arange(k)) & 1).astype(np.float32)
+    return np.concatenate([x, flags], 1)
+
+
+H_EXTRA = N_TYPES + 3  # маска типов, log1p(число событий), позиции самого свежего и самого старого
+HIST_POS_MAX = 256  # позиции событий истории < 256
+
+
+def _hist_extra(d, rows: np.ndarray) -> np.ndarray:
+    bits = d.h_bits[rows].astype(np.int32)
+    onehot = ((bits[:, None] >> np.arange(N_TYPES)) & 1).astype(np.float32)
+    rest = np.stack(
+        [np.log1p(d.h_cnt[rows].astype(np.float32)), d.h_first[rows] / 256.0, d.h_last[rows] / 256.0], 1
+    ).astype(np.float32)
+    return np.concatenate([onehot, rest], 1)
+
+
 class Collate:
     """Собирает батч лент с паддингом. Работает в воркерах DataLoader (memmap открывается лениво)."""
 
@@ -272,7 +590,7 @@ class Collate:
                 else {}
             ),
             **(
-                {"c_tab": pad((b, mm, len(TAB_FEATURES)), d.c_tab[c_rows], c_b, c_p, np.float32)}
+                {"c_tab": pad((b, mm, d.n_tab), _tab_rows(d, c_rows), c_b, c_p, np.float32)}
                 if d.c_tab is not None
                 else {}
             ),
@@ -282,6 +600,25 @@ class Collate:
             "h_type": pad((b, hm), d.h_type[h_rows], h_b, h_p, np.int64),
             "h_src": pad((b, hm), d.h_src[h_rows], h_b, h_p, np.int64),
             "h_mask": pad((b, hm), True, h_b, h_p, bool, False),
+            **(
+                {"h_extra": pad((b, hm, H_EXTRA), _hist_extra(d, h_rows), h_b, h_p, np.float32)}
+                if d.h_bits is not None
+                else {}
+            ),
+            **(
+                {
+                    "h_spos": pad(
+                        (b, hm),
+                        d.h_spos[h_rows].astype(np.int64) + d.h_stream[h_rows].astype(np.int64) * HIST_POS_MAX,
+                        h_b,
+                        h_p,
+                        np.int64,
+                    )
+                }
+                if d.h_spos is not None
+                else {}
+            ),
+            **({"w": torch.from_numpy(d.w[ids])} if d.w is not None else {}),
             **(
                 {
                     "c_hid": pad((b, mm, 2), hash_ids(d.item_id[c_rows]), c_b, c_p, np.int64),
@@ -353,8 +690,11 @@ class HistoryRanker(nn.Module):
         item_ids: bool = False,
         id_dropout: float = 0.2,
         hist_views: tuple[str, ...] = (),
+        prep: dict | None = None,
+        n_tab: int = len(TAB_FEATURES),
     ):
         super().__init__()
+        self.prep = get_prep(prep)
         self.hist_len = hist_len
         for v in hist_views:
             if v != "act" and not (v.startswith("recent") and v[6:].isdigit()):
@@ -373,10 +713,15 @@ class HistoryRanker(nn.Module):
         # f1..f5, missing, 4 «ручных» сходства (+ признаки co-visitation)
         self.c_extra = nn.Linear(len(F_COLS) + 1 + 4 + (len(COVIS_NN) if covis else 0), dim)
         if tab:  # гибрид: все табличные признаки CatBoost через небольшой MLP
-            self.tab = nn.Sequential(nn.Linear(len(TAB_FEATURES), dim), nn.GELU(), nn.Linear(dim, dim))
+            self.tab = nn.Sequential(nn.Linear(n_tab, dim), nn.GELU(), nn.Linear(dim, dim))
         self.h_type = nn.Embedding(N_TYPES, dim)
         self.h_src = nn.Embedding(N_SOURCES, dim)
-        self.h_pos = nn.Embedding(hist_len, dim)
+        if self.prep["stream_pos"]:  # позиция внутри потока: [просмотры | действия]
+            self.h_spos = nn.Embedding(2 * HIST_POS_MAX, dim)
+        else:
+            self.h_pos = nn.Embedding(hist_len, dim)
+        if self.prep["dedup"]:
+            self.h_extra = nn.Linear(H_EXTRA, dim)
         self.user_proj = nn.Linear(EMB_DIM, dim)
         self.h_norm = nn.LayerNorm(dim)
         self.blocks = nn.ModuleList(Block(dim, heads, dropout, len(self.hist_views)) for _ in range(layers))
@@ -393,7 +738,11 @@ class HistoryRanker(nn.Module):
         recent = h_mask & (torch.arange(h_mask.shape[1], device=h_mask.device) < 20)
         s_r20 = sim.masked_fill(~recent[:, None, :], -2.0).max(-1).values.clamp_min(-1.0)
         s_user = torch.einsum("bmd,bd->bm", c_emb, b["user"])
-        parts = [b["c_f"], b["c_miss"][..., None], torch.stack([s_user, s_max, s_mean, s_r20], -1)]
+        c_f = b["c_f"]
+        if self.training and self.prep["f4_dropout"] > 0:
+            drop = torch.rand(c_f.shape[0], 1, device=c_f.device) < self.prep["f4_dropout"]
+            c_f = torch.cat([c_f[..., :3], c_f[..., 3:4].masked_fill(drop[..., None], 0.0), c_f[..., 4:]], -1)
+        parts = [c_f, b["c_miss"][..., None], torch.stack([s_user, s_max, s_mean, s_r20], -1)]
         if "c_cv" in b:
             parts.append(b["c_cv"])
         extra = torch.cat(parts, -1)
@@ -403,7 +752,9 @@ class HistoryRanker(nn.Module):
             x = x + self.tab(b["c_tab"])
         pos = torch.arange(h_emb.shape[1], device=h_emb.device).clamp_max(self.hist_len - 1)
         hist = self.item_proj(h_emb) + self.cat(b["h_cat"]) + self.h_type(b["h_type"]) + self.h_src(b["h_src"])
-        hist = hist + self.h_pos(pos)[None]
+        hist = hist + (self.h_spos(b["h_spos"]) if "h_spos" in b else self.h_pos(pos)[None])
+        if "h_extra" in b:
+            hist = hist + self.h_extra(b["h_extra"])
         if "c_hid" in b:
             x = x + self.ids(b["c_hid"])
             hist = hist + self.ids(b["h_hid"])
@@ -453,14 +804,21 @@ def distill_loss(scores: torch.Tensor, soft: torch.Tensor, mask: torch.Tensor, t
     return -(t * logp * mask).sum(1).mean()
 
 
-def listwise_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """Softmax CE по ленте: среднее -log p(позитив) по позитивам, затем среднее по лентам с позитивами."""
+def listwise_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, w=None) -> torch.Tensor:
+    """Softmax CE по ленте: среднее -log p(позитив) по позитивам, затем среднее по лентам с позитивами.
+
+    w — веса лент (None — все равны); взвешенное среднее по лентам с позитивами."""
     logp = F.log_softmax(scores.float().masked_fill(~mask, -1e4), dim=1)
     pos = target * mask
     n_pos = pos.sum(1)
     per_feed = -(logp * pos).sum(1) / n_pos.clamp_min(1)
     has = n_pos > 0
-    return per_feed[has].mean() if has.any() else scores.sum() * 0
+    if not has.any():
+        return scores.sum() * 0
+    if w is None:
+        return per_feed[has].mean()
+    w = w.float()[has]
+    return (per_feed[has] * w).sum() / w.sum().clamp_min(1e-6)
 
 
 def softmax_bce_loss(scores, target, mask, bce_weight: float = 0.3):
@@ -492,3 +850,22 @@ def lambda_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) 
 
 
 LOSSES = {"softmax": listwise_loss, "softmax_bce": softmax_bce_loss, "lambda": lambda_loss}
+
+
+def build_model(cfg: dict) -> HistoryRanker:
+    """Модель по конфигу прогона (cfg из чекпоинта или train_nn)."""
+    nan_cols = (cfg.get("tab_stats") or {}).get("nan_cols", []) if get_prep(cfg.get("prep"))["nan_flags"] else []
+    return HistoryRanker(
+        dim=cfg["dim"],
+        layers=cfg["layers"],
+        dropout=cfg["dropout"],
+        hist_len=cfg.get("hist_len", HIST_LEN),
+        cat_tokens=cfg.get("cat_tokens", False),
+        covis=bool(cfg.get("covis")),
+        tab=bool(cfg.get("tab")),
+        item_ids=cfg.get("item_ids", False),
+        id_dropout=cfg.get("id_dropout", 0.2),
+        hist_views=tuple(cfg.get("hist_views", ())),
+        prep=cfg.get("prep"),
+        n_tab=len(TAB_FEATURES) + len(nan_cols),
+    )
