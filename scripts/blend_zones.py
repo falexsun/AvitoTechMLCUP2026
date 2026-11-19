@@ -59,11 +59,36 @@ def search(mask: np.ndarray, x, f, t, step, refine_step, names, workers) -> list
     return weights
 
 
-def fit(rows: np.ndarray, z, x, f, t, step, refine_step, names, workers):
-    """Общие веса и веса по зонам, подобранные на строках rows."""
-    glob = search(rows, x, f, t, step, refine_step, names, workers)
-    per = [search(rows & (z == i), x, f, t, step, refine_step, names, workers) for i in range(len(ZONES))]
-    return glob, per
+def fit(rows: np.ndarray, z, x, f, t, step, refine_step, names, workers, experts=None):
+    """Общие веса и веса по зонам, подобранные на строках rows.
+
+    experts (зона -> имя модели): общие веса — только по остальным моделям, а в зоне эксперта подбирается одна доля
+    α: (1 − α) · общий ансамбль + α · эксперт. Один параметр на зону вместо целого набора весов — меньше подгонки под val.
+    """
+    if not experts:
+        glob = search(rows, x, f, t, step, refine_step, names, workers)
+        per = [search(rows & (z == i), x, f, t, step, refine_step, names, workers) for i in range(len(ZONES))]
+        return glob, per
+    base = [j for j, n in enumerate(names) if n not in experts.values()]
+    wb = search(rows, x[:, base], f, t, step, refine_step, [names[j] for j in base], workers)
+    glob = np.zeros(len(names))
+    glob[base] = wb
+    per = []
+    for i, zn in enumerate(ZONES):
+        if zn not in experts:
+            per.append(glob.tolist())
+            continue
+        e = names.index(experts[zn])
+        m = rows & (z == i)
+        cands = []
+        for a in np.round(np.arange(0, 1 + 1e-9, 0.05), 2):
+            w = (1 - a) * glob
+            w[e] = a
+            cands.append((ndcg(f[m], t[m], x[m] @ w.astype(np.float32)), float(a), w.tolist()))
+        best = max(cands, key=lambda c: c[0])
+        logger.info(f"{zn}: доля эксперта {best[1]:.2f} (без эксперта {cands[0][0]:.4f}, с ним {best[0]:.4f})")
+        per.append(best[2])
+    return glob.tolist(), per
 
 
 def zone_score(x, z, per) -> np.ndarray:
@@ -77,12 +102,18 @@ def zone_score(x, z, per) -> np.ndarray:
 @click.option("--step", type=float, default=0.1)
 @click.option("--refine-step", type=float, default=0.01)
 @click.option("--workers", type=int, default=12)
-def main(members, name, step, refine_step, workers):
+@click.option("--expert", "expert_opts", multiple=True, help="zone=member: эксперт зоны (long / active / rest)")
+def main(members, name, step, refine_step, workers, expert_opts):
+    experts = dict(e.split("=", 1) for e in expert_opts)
     val_paths, test_paths = {}, {}
     for m in members:
         n, paths = m.split("=", 1)
         val_paths[n], test_paths[n] = paths.split(",")
     names = list(val_paths)
+    if not experts:  # участник x_<зона> — эксперт этой зоны
+        experts = {n[2:]: n for n in names if n.startswith("x_") and n[2:] in ZONES}
+    if experts:
+        logger.info(f"эксперты: {experts}")
 
     val = pl.read_parquet(impression_files("val"), columns=[*KEYS, "target"]).explode("item_id", "target")
     val = blend.load(val, val_paths).join(zones("val"), on="feed_id", how="left")
@@ -96,7 +127,7 @@ def main(members, name, step, refine_step, workers):
     deltas = []
     for k in range(2):
         tr, te = fold != k, fold == k
-        glob, per = fit(tr, z, x, f, t, step, refine_step, names, workers)
+        glob, per = fit(tr, z, x, f, t, step, refine_step, names, workers, experts)
         g = ndcg(f[te], t[te], x[te] @ np.asarray(glob, dtype=np.float32))
         zs = ndcg(f[te], t[te], zone_score(x[te], z[te], per))
         line = [f"фолд {k}: общие веса {g:.5f}, по зонам {zs:.5f} (Δ {zs - g:+.5f})"]
@@ -110,7 +141,7 @@ def main(members, name, step, refine_step, workers):
     mean_delta = float(np.mean(deltas))
     logger.info(f"среднее Δ по фолдам: {mean_delta:+.5f}")
 
-    glob, per = fit(np.ones(len(f), dtype=bool), z, x, f, t, step, refine_step, names, workers)
+    glob, per = fit(np.ones(len(f), dtype=bool), z, x, f, t, step, refine_step, names, workers, experts)
 
     g_all = ndcg(f, t, x @ np.asarray(glob, dtype=np.float32))
     z_all = ndcg(f, t, zone_score(x, z, per))
