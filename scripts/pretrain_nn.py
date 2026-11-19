@@ -53,7 +53,12 @@ def evaluate(model, data: PretrainData, coll: PretrainCollate, batch: int, devic
 @click.option("--dropout", type=float, default=0.1)
 @click.option("--hist-len", type=int, default=256)
 @click.option("--negatives", type=int, default=99, help="Негативов на пример (лента ранкера — ~96 кандидатов).")
-@click.option("--same-cat", type=float, default=0.75, help="Доля негативов той же категории, что цель.")
+@click.option("--same-cat", type=float, default=0.75, help="Доля той же категории среди нетрудных негативов.")
+@click.option("--hard", type=float, default=0.0, help="Доля трудных негативов (ближайшие к цели по эмбеддингу).")
+@click.option("--hard-pool", type=int, default=512, help="Из скольких действий той же категории выбирать трудные.")
+@click.option(
+    "--earliest-train", is_flag=True, help="train — история самой ранней ленты пользователя (без будущих позитивов)."
+)
 @click.option("--repeat-test", type=int, default=3, help="Сколько раз за эпоху проходить пользователей val/test.")
 @click.option("--max-users", type=int, default=None, help="Подвыборка пользователей train (отладка).")
 @click.option("--eval-users", type=int, default=5000)
@@ -63,8 +68,8 @@ def evaluate(model, data: PretrainData, coll: PretrainCollate, batch: int, devic
 @click.option("--seed", type=int, default=42)
 @click.option("--notes", default="")
 def main(
-    name, epochs, batch, lr, dim, layers, dropout, hist_len, negatives, same_cat, repeat_test, max_users,
-    eval_users, evals_per_epoch, ema, workers, seed, notes,
+    name, epochs, batch, lr, dim, layers, dropout, hist_len, negatives, same_cat, hard, hard_pool, earliest_train,
+    repeat_test, max_users, eval_users, evals_per_epoch, ema, workers, seed, notes,
 ):  # fmt: skip
     seed_everything(seed)
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -75,16 +80,19 @@ def main(
     # cfg в формате train_nn: build_model собирает ту же архитектуру (без covis/tab — их в предобучении нет)
     cfg = dict(
         dim=dim, layers=layers, dropout=dropout, hist_len=hist_len, epochs=epochs, batch=batch, lr=lr,
-        negatives=negatives, same_cat=same_cat, repeat_test=repeat_test, max_users=max_users, ema=ema, seed=seed,
+        negatives=negatives, same_cat=same_cat, hard=hard, hard_pool=hard_pool, earliest_train=earliest_train, repeat_test=repeat_test, max_users=max_users, ema=ema, seed=seed,
         pretrain=True,
     )  # fmt: skip
 
     t = time.time()
-    splits = [PretrainData(s, hist_len, max_users if s == "train" else None, seed) for s in ("train", "val", "test")]
+    splits = [
+        PretrainData(s, hist_len, max_users if s == "train" else None, seed, earliest=earliest_train and s == "train")
+        for s in ("train", "val", "test")
+    ]
     ev = PretrainData("val", hist_len, eval_users, seed + 1)  # те же пользователи val, но цель — самое свежее действие
     logger.info(f"данные: {time.time() - t:.0f} с")
 
-    colls = [PretrainCollate(d, negatives, same_cat) for d in splits]
+    colls = [PretrainCollate(d, negatives, same_cat, hard=hard, hard_pool=hard_pool) for d in splits]
     sampler = SplitBatches([len(d) for d in splits], batch, [1, repeat_test, repeat_test], seed)
     dl = torch.utils.data.DataLoader(
         MultiSplit(colls),
@@ -95,7 +103,7 @@ def main(
         pin_memory=True,
         prefetch_factor=4 if workers else None,
     )
-    ev_coll = PretrainCollate(ev, negatives, same_cat, fixed=True)
+    ev_coll = PretrainCollate(ev, negatives, same_cat, fixed=True, hard=hard, hard_pool=hard_pool)
 
     model = build_model(cfg).to(device)
     ema_model = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(ema)) if ema else None

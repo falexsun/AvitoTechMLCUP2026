@@ -20,23 +20,20 @@ from avito_cup.data import EMB_DIM, impression_files, load_item_embeddings
 from avito_cup.models.nn_ranker import F_COLS, N_CATS, VIEW_TYPE, _gather
 
 TARGET_WINDOW = 32  # целевое действие — среди 32 самых свежих событий
+HARD_MAX_SIM = 0.97  # косинус выше — почти копия объявления (переразмещение), не берём в негативы
 CAT_POOL = 20_000_000  # событий сплита в пуле негативов «той же категории» (подвыборка)
 
 
 class PretrainData:
     """Истории последней ленты каждого пользователя сплита — плоскими массивами со смещениями."""
 
-    def __init__(self, split: str, hist_len: int, max_users: int | None = None, seed: int = 0):
+    def __init__(self, split: str, hist_len: int, max_users: int | None = None, seed: int = 0, earliest: bool = False):
+        """earliest — история САМОЙ РАННЕЙ ленты пользователя: в ней нет событий после лент train, т.е. нет их
+        позитивов (иначе скор предобученной модели на лентах train «знает» будущее и как признак ранкера переобучит)."""
         self.split, self.hist_len = split, hist_len
         files = impression_files(split)
-        last = (
-            pl.scan_parquet(files)
-            .select("feed_id", "user_id", "timestamp")
-            .sort("timestamp")
-            .group_by("user_id")
-            .last()
-            .collect()["feed_id"]
-        )
+        g = pl.scan_parquet(files).select("feed_id", "user_id", "timestamp").sort("timestamp").group_by("user_id")
+        last = (g.first() if earliest else g.last()).collect()["feed_id"]
         if max_users:
             last = last.sample(min(max_users, len(last)), seed=seed)
         cols = [
@@ -84,8 +81,14 @@ class PretrainData:
 class PretrainCollate:
     """Батч в формате Collate ранкера. fixed=True (проверка): k — самое свежее действие, негативы детерминированы."""
 
-    def __init__(self, data: PretrainData, negatives: int, same_cat: float, fixed: bool = False):
+    def __init__(
+        self, data: PretrainData, negatives: int, same_cat: float, fixed: bool = False, hard: float = 0.0,
+        hard_pool: int = 512,
+    ):  # fmt: skip
+        """hard — доля «трудных» негативов: из hard_pool случайных действий той же категории берём самые похожие на
+        цель по эмбеддингу (кроме почти копий, косинус > HARD_MAX_SIM)."""
         self.d, self.neg, self.same_cat, self.fixed = data, negatives, same_cat, fixed
+        self.hard, self.hard_pool = hard, hard_pool
         self.emb, self.rng = None, None
 
     def __call__(self, ids):
@@ -99,8 +102,10 @@ class PretrainCollate:
         b, mm = len(ids), 1 + self.neg
         c_ev = np.zeros((b, mm), np.int64)  # индексы событий-кандидатов (0 — цель)
         c_ok = np.ones((b, mm), bool)
-        h_rows, h_b, h_p = [], [], []
-        n_same = int(round(self.neg * self.same_cat))
+        h_rows, h_b, h_p, cand = [], [], [], []
+        n_hard = int(round(self.neg * self.hard))
+        n_same = int(round((self.neg - n_hard) * self.same_cat))
+        tgts = np.zeros(b, np.int64)
         for j, i in enumerate(ids):
             s, e = d.off[i], d.off[i + 1]
             w = slice(s, min(e, s + TARGET_WINDOW))
@@ -117,12 +122,26 @@ class PretrainCollate:
             h_rows.append(ctx)
             h_b.append(np.full(len(ctx), j))
             h_p.append(np.arange(len(ctx)))
+            tgts[j] = tgt
             c = d.cat[tgt]
             lo, hi = d.pool_off[c], d.pool_off[c + 1]
-            same = d.pool[rng.integers(lo, hi, n_same) if hi > lo else rng.integers(0, len(d.pool), n_same)]
-            rand = d.pool[rng.integers(0, len(d.pool), self.neg - n_same)]
-            c_ev[j] = np.r_[tgt, same, rand]
-            c_ok[j, 1:] = d.item[c_ev[j, 1:]] != d.item[tgt]  # тот же item среди негативов — не негатив
+            if hi <= lo:  # категории нет в пуле — весь пул
+                lo, hi = 0, len(d.pool)
+            same = d.pool[rng.integers(lo, hi, n_same)]
+            rand = d.pool[rng.integers(0, len(d.pool), self.neg - n_hard - n_same)]
+            c_ev[j, 1 + n_hard :] = np.r_[same, rand]
+            if n_hard:
+                cand.append(d.pool[rng.integers(lo, hi, self.hard_pool)])
+        c_ev[:, 0] = tgts
+        if n_hard:  # трудные негативы: ближайшие к цели по косинусу среди hard_pool действий той же категории
+            cand = np.stack(cand)  # (b, P)
+            ce = _gather(self.emb, d.idx[cand.ravel()]).reshape(b, self.hard_pool, EMB_DIM)
+            te = _gather(self.emb, d.idx[tgts])
+            sim = np.einsum("bpd,bd->bp", ce, te)
+            sim[(sim > HARD_MAX_SIM) | (d.item[cand] == d.item[tgts][:, None])] = -2.0
+            top = np.argpartition(-sim, n_hard - 1, axis=1)[:, :n_hard]
+            c_ev[:, 1 : 1 + n_hard] = np.take_along_axis(cand, top, 1)
+        c_ok[:, 1:] = d.item[c_ev[:, 1:]] != d.item[tgts][:, None]  # тот же item среди негативов — не негатив
         h_rows = np.concatenate(h_rows)
         h_b, h_p = np.concatenate(h_b), np.concatenate(h_p)
         hm = max(int(h_p.max()) + 1 if len(h_p) else 1, 1)
