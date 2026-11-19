@@ -28,6 +28,7 @@ from avito_cup.models.nn_ranker import (
     build_model,
     distill_loss,
     get_prep,
+    prod_loss,
 )
 from avito_cup.paths import MODELS_DIR, SUBMISSIONS_DIR
 from avito_cup.submission import save_submission
@@ -91,7 +92,8 @@ def to_device(b, device):
 
 
 @torch.no_grad()
-def predict(model, data: FeedData, batch: int, workers: int, device) -> np.ndarray:
+def predict(model, data: FeedData, batch: int, workers: int, device, prod: bool = False) -> np.ndarray:
+    """prod=True — скор головы прода («мнение прода») вместо основного."""
     model.eval()
     scores = np.zeros(data.m_off[-1], dtype=np.float32)
     for b in loader(data, batch, workers, shuffle=False):
@@ -100,6 +102,8 @@ def predict(model, data: FeedData, batch: int, workers: int, device) -> np.ndarr
         b = to_device(b, device)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
             s = model(b)
+        if prod:
+            s = model.last_prod
         scores[rows] = s.float()[b["c_mask"]].cpu().numpy()
     model.train()
     return scores
@@ -215,6 +219,8 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default="both",
     help="end — только расстояние до конца ленты (без позиции прода).",
 )
+@click.option("--prod-weight", type=float, default=0.0, help="Вес второй головы: ранжирование прода (pos в train).")
+@click.option("--prod-temp", type=float, default=10.0, help="Температура цели головы прода (в позициях).")
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -259,6 +265,8 @@ def main(
     pos_tower,
     pop,
     pos_tower_mode,
+    prod_weight,
+    prod_temp,
 ):
     prep = get_prep(
         dict(
@@ -310,6 +318,8 @@ def main(
         feed_weights=feed_weights,
         pos_tower=pos_tower,
         pos_tower_mode=pos_tower_mode,
+        prod_weight=prod_weight,
+        prod_temp=prod_temp,
     )
 
     t = time.time()
@@ -329,8 +339,9 @@ def main(
     if feed_weights == "val_mh":
         train.w = shape_weights(train, val)
     tower = None
-    if pos_tower is not None:  # только train: у val/test позиций нет (случайный порядок)
+    if pos_tower is not None or prod_weight > 0:  # только train: у val/test позиций нет (случайный порядок)
         train.load_positions(train_list)
+    if pos_tower is not None:
         tower = PosTower(pos_tower, use_pos=pos_tower_mode == "both").to(device)
 
     model = build_model(cfg).to(device)
@@ -388,6 +399,8 @@ def main(
             if tower is not None:
                 scores = scores + tower(b)
             loss = loss_fn(scores, b["target"], b["c_mask"], **({"w": b["w"]} if "w" in b else {}))
+            if prod_weight > 0:
+                loss = loss + prod_weight * prod_loss(model.last_prod, b["c_pos"], b["c_mask"], prod_temp)
             if kd_iter is not None and i % kd_every == 0:
                 kb = next(kd_iter)
                 kb.pop("rows")
@@ -423,6 +436,15 @@ def main(
         {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": best_scores}
     ).write_parquet(out_dir / "val_scores.parquet")
     metrics = {"ndcg": best, "params": n_params, "history": history}
+    if prod_weight > 0:  # «мнение прода» на val — отдельный участник ансамбля
+        model.load_state_dict(torch.load(out_dir / "model.pt", weights_only=True)["model"])
+        sp = predict(model, val, 256, workers, device, prod=True)
+        fid = np.repeat(val.feed_id, np.diff(val.m_off))
+        pl.DataFrame({"feed_id": fid, "item_id": val.item_id, "score": sp}).write_parquet(
+            out_dir / "val_prod_scores.parquet"
+        )
+        metrics["ndcg_prod"] = float(ndcg(fid, val.target, sp))
+        logger.info(f"голова прода: val NDCG {metrics['ndcg_prod']:.4f}")
     if tower is not None:  # выученное смещение прода — для отчёта
         torch.save(tower.state_dict(), out_dir / "pos_tower.pt")
         pw, rw = tower.pos.weight.detach().cpu().squeeze(1), tower.rpos.weight.detach().cpu().squeeze(1)
@@ -441,6 +463,9 @@ def main(
             {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
         )
         sub.write_parquet(out_dir / "test_scores.parquet")
+        if prod_weight > 0:
+            sp = predict(model, test, 256, workers, device, prod=True)
+            sub.with_columns(score=pl.Series(sp)).write_parquet(out_dir / "test_prod_scores.parquet")
         path = save_submission(sub, SUBMISSIONS_DIR / f"{run}.parquet")
         logger.info(f"submission -> {path}")
 

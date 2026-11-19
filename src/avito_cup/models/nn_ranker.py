@@ -780,6 +780,7 @@ class HistoryRanker(nn.Module):
         prep: dict | None = None,
         n_tab: int = len(TAB_FEATURES),
         feed_rel: bool = False,
+        prod_head: bool = False,
     ):
         super().__init__()
         self.prep = get_prep(prep)
@@ -823,6 +824,9 @@ class HistoryRanker(nn.Module):
         self.h_norm = nn.LayerNorm(dim)
         self.blocks = nn.ModuleList(Block(dim, heads, dropout, len(self.hist_views)) for _ in range(layers))
         self.head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
+        if prod_head:  # «мнение прода»: та же лента, цель — ранжирование продовой выдачи (pos в train)
+            self.prod_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
+        self.last_prod = None  # скор головы прода последнего forward (если она есть)
 
     def forward(self, b):
         c_emb, h_emb, h_mask = b["c_emb"], b["h_emb"], b["h_mask"]
@@ -878,6 +882,8 @@ class HistoryRanker(nn.Module):
         # голова — в float32: в bf16 у скоров ~3 значащих цифры, и четверть кандидатов ленты получала ничьи
         with torch.autocast(device_type=x.device.type, enabled=False):
             out = self.head(x.float()).squeeze(-1)
+            if hasattr(self, "prod_head"):
+                self.last_prod = self.prod_head(x.float()).squeeze(-1).masked_fill(c_pad, -1e4)
         return out.masked_fill(c_pad, -1e4)
 
     @staticmethod
@@ -908,6 +914,15 @@ def distill_loss(scores: torch.Tensor, soft: torch.Tensor, mask: torch.Tensor, t
     t = F.softmax((soft / temp).masked_fill(~mask, -1e4), dim=1)
     logp = F.log_softmax((scores.float() / temp).masked_fill(~mask, -1e4), dim=1)
     return -(t * logp * mask).sum(1).mean()
+
+
+def prod_loss(scores: torch.Tensor, pos: torch.Tensor, mask: torch.Tensor, temp: float = 10.0) -> torch.Tensor:
+    """ListNet к ранжированию прода: цель ∝ exp(−(pos − min pos ленты) / temp) — верх выдачи прода."""
+    p = pos.float().masked_fill(~mask, 1e4)
+    rel = (p - p.min(1, keepdim=True).values) / temp
+    target = torch.softmax((-rel).masked_fill(~mask, -1e4), 1)
+    logp = torch.log_softmax(scores.float().masked_fill(~mask, -1e4), 1)
+    return -(target * logp).sum(1).mean()
 
 
 def listwise_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, w=None) -> torch.Tensor:
@@ -987,4 +1002,5 @@ def build_model(cfg: dict) -> HistoryRanker:
         prep=cfg.get("prep"),
         n_tab=len(TAB_FEATURES) + len(nan_cols),
         feed_rel=cfg.get("feed_rel", False),
+        prod_head=cfg.get("prod_weight", 0) > 0,
     )
