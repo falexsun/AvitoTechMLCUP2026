@@ -209,6 +209,12 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default=None,
     help="Башня позиции прода на обучении (логит pos + до конца ленты); значение — доля лент без башни.",
 )
+@click.option(
+    "--pos-tower-mode",
+    type=click.Choice(["both", "end"]),
+    default="both",
+    help="end — только расстояние до конца ленты (без позиции прода).",
+)
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -252,6 +258,7 @@ def main(
     pt_scores,
     pos_tower,
     pop,
+    pos_tower_mode,
 ):
     prep = get_prep(
         dict(
@@ -302,6 +309,7 @@ def main(
         prep=prep,
         feed_weights=feed_weights,
         pos_tower=pos_tower,
+        pos_tower_mode=pos_tower_mode,
     )
 
     t = time.time()
@@ -323,7 +331,7 @@ def main(
     tower = None
     if pos_tower is not None:  # только train: у val/test позиций нет (случайный порядок)
         train.load_positions(train_list)
-        tower = PosTower(pos_tower).to(device)
+        tower = PosTower(pos_tower, use_pos=pos_tower_mode == "both").to(device)
 
     model = build_model(cfg).to(device)
     if init_from:  # продолжение: стартуем с сохранённых (EMA-)весов, расписание lr — заново

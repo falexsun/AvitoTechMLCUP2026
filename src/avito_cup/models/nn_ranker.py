@@ -594,8 +594,11 @@ class PosTower(nn.Module):
     На val/test (случайный порядок) башни нет. drop — доля лент без башни (чтобы модель не переложила на неё всё).
     """
 
-    def __init__(self, drop: float = 0.1):
+    def __init__(self, drop: float = 0.1, use_pos: bool = True):
+        """use_pos=False — только «до конца ленты»: обрыв лога на клике — чистый артефакт, а позиция прода несёт
+        и знание прода о релевантности (полная башня его отнимает у модели)."""
         super().__init__()
+        self.use_pos = use_pos
         self.pos = nn.Embedding(POS_MAX, 1)
         self.rpos = nn.Embedding(RPOS_MAX, 1)
         nn.init.zeros_(self.pos.weight)
@@ -603,7 +606,9 @@ class PosTower(nn.Module):
         self.drop = drop
 
     def forward(self, b) -> torch.Tensor:
-        out = (self.pos(b["c_pos"]) + self.rpos(b["c_rpos"])).squeeze(-1)
+        out = self.rpos(b["c_rpos"]).squeeze(-1)
+        if self.use_pos:
+            out = out + self.pos(b["c_pos"]).squeeze(-1)
         if self.drop > 0:
             keep = torch.rand(out.shape[0], 1, device=out.device) >= self.drop
             out = out * keep
