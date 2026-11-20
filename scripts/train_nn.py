@@ -166,7 +166,19 @@ def rescore_model(model_dir: str, workers: int) -> None:
 )
 @click.option("--tab", default=None, help="Гибрид: табличные признаки кандидатов из кэша CatBoost, например v1.")
 @click.option(
-    "--distill", default=None, help="Скоры учителя на test (parquet): transductive-дистилляция на лентах test."
+    "--distill", default=None, help="Скоры учителя (parquet): transductive-дистилляция на лентах --distill-split."
+)
+@click.option(
+    "--distill-split",
+    type=click.Choice(["test", "val"]),
+    default="test",
+    help="Чьи ленты (без меток) дистиллировать. val — проверка эффекта: учимся на половине val, мерим на обеих.",
+)
+@click.option(
+    "--distill-half",
+    type=click.Choice(["all", "a", "b"]),
+    default="all",
+    help="Только ленты с чётным (a) или нечётным (b) feed_id — для проверки на val по половинам.",
 )
 @click.option("--kd-weight", type=float, default=0.5)
 @click.option("--kd-every", type=int, default=4, help="Шаг дистилляции раз в N шагов обучения.")
@@ -256,6 +268,8 @@ def main(
     distill,
     kd_weight,
     kd_every,
+    distill_split,
+    distill_half,
     init_from,
     item_ids,
     id_dropout,
@@ -315,6 +329,8 @@ def main(
         distill=distill,
         kd_weight=kd_weight,
         kd_every=kd_every,
+        distill_split=distill_split,
+        distill_half=distill_half,
         init=str(init_from) if init_from else None,
         zone=zone,
         feed_rel=feed_rel,
@@ -379,12 +395,18 @@ def main(
         logger.info(f"зона {zone}: {len(train_idx):,} лент train, {len(val_zone):,} лент val")
     dl = loader(train, batch, workers, shuffle=True, idx=train_idx)
     kd_iter = None
-    if distill:  # ленты test с мягкими целями учителя; меток test не видим
+    if distill:  # ленты test (или val) с мягкими целями учителя; их меток не используем
         kd_data = FeedData(
-            impression_files("test"), "test", hist_len, cat_tokens, covis, tab, train.tab_stats, item_ids, prep=prep
-        )
+            impression_files(distill_split), distill_split, hist_len, cat_tokens, covis, tab, train.tab_stats, item_ids,
+            prep=prep,
+        )  # fmt: skip
+        kd_data.target = None
         kd_data.set_soft_targets(distill)
-        kd_loader = loader(kd_data, batch, 2, shuffle=True)
+        kd_idx = None
+        if distill_half != "all":
+            kd_idx = np.nonzero(kd_data.feed_id % 2 == (0 if distill_half == "a" else 1))[0]
+        logger.info(f"дистилляция: {distill_split}, лент {len(kd_data) if kd_idx is None else len(kd_idx):,}")
+        kd_loader = loader(kd_data, batch, 2, shuffle=True, idx=kd_idx)
 
         def cycle():
             while True:
