@@ -221,6 +221,12 @@ def rescore_model(model_dir: str, workers: int) -> None:
 )
 @click.option("--prod-weight", type=float, default=0.0, help="Вес второй головы: ранжирование прода (pos в train).")
 @click.option("--prod-temp", type=float, default=10.0, help="Температура цели головы прода (в позициях).")
+@click.option(
+    "--prod-decay",
+    type=float,
+    default=None,
+    help="Вес головы прода линейно убывает до 0 к этой доле обучения (0.5 — к середине); по умолчанию постоянный.",
+)
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -267,6 +273,7 @@ def main(
     pos_tower_mode,
     prod_weight,
     prod_temp,
+    prod_decay,
 ):
     prep = get_prep(
         dict(
@@ -320,6 +327,7 @@ def main(
         pos_tower_mode=pos_tower_mode,
         prod_weight=prod_weight,
         prod_temp=prod_temp,
+        prod_decay=prod_decay,
     )
 
     t = time.time()
@@ -399,8 +407,9 @@ def main(
             if tower is not None:
                 scores = scores + tower(b)
             loss = loss_fn(scores, b["target"], b["c_mask"], **({"w": b["w"]} if "w" in b else {}))
-            if prod_weight > 0:
-                loss = loss + prod_weight * prod_loss(model.last_prod, b["c_pos"], b["c_mask"], prod_temp)
+            prod_w = prod_weight * (max(0.0, 1 - step / (prod_decay * total)) if prod_decay else 1.0)
+            if prod_w > 0:
+                loss = loss + prod_w * prod_loss(model.last_prod, b["c_pos"], b["c_mask"], prod_temp)
             if kd_iter is not None and i % kd_every == 0:
                 kb = next(kd_iter)
                 kb.pop("rows")
