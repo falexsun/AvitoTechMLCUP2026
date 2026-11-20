@@ -239,6 +239,21 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default=None,
     help="Вес головы прода линейно убывает до 0 к этой доле обучения (0.5 — к середине); по умолчанию постоянный.",
 )
+@click.option(
+    "--cv-dropout", type=float, default=0.0, help="Доля кандидатов train с обнулённой co-visitation («холодные»)."
+)
+@click.option(
+    "--mix-val",
+    type=float,
+    default=0.0,
+    help="Подмешать ленты val с метками в обучение: столько проходов по ним за эпоху (0 — выкл.).",
+)
+@click.option(
+    "--mix-val-half",
+    type=click.Choice(["all", "a"]),
+    default="all",
+    help="a — только чётные feed_id, лучший шаг и NDCG — по половине B; all — весь val (финал), сохраняется последний шаг.",
+)
 @click.option("--score-train", is_flag=True, help="Посчитать скоры на 256 файлах кэша train (train_scores.parquet).")
 def main(
     name,
@@ -288,6 +303,9 @@ def main(
     prod_weight,
     prod_temp,
     prod_decay,
+    cv_dropout,
+    mix_val,
+    mix_val_half,
 ):
     prep = get_prep(
         dict(
@@ -299,6 +317,7 @@ def main(
             f4_dropout=f4_dropout,
             pt_scores=pt_scores,
             pop=pop,
+            cv_dropout=cv_dropout,
         )
     )
     hist_views = tuple(v for v in hist_views.split(",") if v)
@@ -344,6 +363,8 @@ def main(
         prod_weight=prod_weight,
         prod_temp=prod_temp,
         prod_decay=prod_decay,
+        mix_val=mix_val,
+        mix_val_half=mix_val_half,
     )
 
     t = time.time()
@@ -413,6 +434,20 @@ def main(
                 yield from kd_loader
 
         kd_iter = cycle()
+    mix_iter, mix_every = None, 0
+    if mix_val > 0:  # ленты val с метками как дополнительные данные обучения
+        mix_idx = None if mix_val_half == "all" else np.nonzero(val.feed_id % 2 == 0)[0]
+        mix_loader = loader(val, batch, 2, shuffle=True, idx=mix_idx)
+        mix_every = max(1, round(len(dl) / (mix_val * len(mix_loader))))
+        if mix_val_half == "a" and val_zone is None:
+            val_zone = np.nonzero(val.feed_id % 2 == 1)[0]  # оценка — по половине B, которую модель не видит
+        logger.info(f"val в обучении: {len(mix_loader)} батчей, батч val каждые {mix_every} шагов")
+
+        def cycle_mix():
+            while True:
+                yield from mix_loader
+
+        mix_iter = cycle_mix()
     total = epochs * len(dl)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=total, pct_start=0.05)
     eval_every = max(1, len(dl) // evals_per_epoch)
@@ -439,6 +474,13 @@ def main(
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     ks = model(kb)
                 loss = loss + kd_weight * distill_loss(ks, kb["soft"], kb["c_mask"])
+            if mix_iter is not None and i % mix_every == 0:
+                vb = next(mix_iter)
+                vb.pop("rows")
+                vb = to_device(vb, device)
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    vs = model(vb)
+                loss = loss + loss_fn(vs, vb["target"], vb["c_mask"])
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -459,7 +501,7 @@ def main(
                     m = {**m, "ndcg_all": m["ndcg"], "ndcg": ndcg(fid[zm], val.target[zm], s[zm])}
                 history.append({"epoch": epoch + 1, "step": step, **m})
                 logger.info(f"val: эпоха {epoch + 1} шаг {i}: ndcg {m['ndcg']:.4f} (лучший {max(best, m['ndcg']):.4f})")
-                if m["ndcg"] > best:
+                if m["ndcg"] > best or (mix_val > 0 and mix_val_half == "all"):  # val в обучении — берём последний шаг
                     best, best_scores = m["ndcg"], s
                     torch.save({"model": eval_model.state_dict(), "cfg": cfg}, out_dir / "model.pt")
 

@@ -52,11 +52,13 @@ _HASH_B = np.array([0x165667B1, 0x27D4EB2F], dtype=np.uint64)
 #   tab_transform — "std" (mean/std) или "rankgauss" (квантили train -> нормальное распределение)
 #   nan_flags    — флаги пропусков табличных признаков (по одному на группу признаков с одинаковым шаблоном NaN)
 #   f4_dropout   — доля лент train, у которых f4 обнуляется (связь f4 с таргетом в train и val разная)
+#   cv_dropout   — доля кандидатов train с обнулёнными признаками co-visitation: имитация «холодных» объявлений
+#                  (без связей и популярности в графе — 19% кандидатов train, 45% val, 52% test)
 #   pt_scores    — скор предобученной модели «следующий контакт» как вход кандидата (CACHE_DIR/<имя>/<сплит>.parquet,
 #                  считает scripts/pretrain_scores.py); на вход — z-оценка внутри ленты и отставание от лучшего
 PREP_DEFAULTS = dict(
     dedup=False, stream_pos=False, clean_codes=False, tab_transform="std", nan_flags=False, f4_dropout=0.0, pop=None,
-    pt_scores=None,
+    pt_scores=None, cv_dropout=0.0,
 )  # fmt: skip
 TRAIN_ONLY_SOURCES = (28, 30)
 TRAIN_ONLY_HIST_CATS = (1,)
@@ -843,9 +845,13 @@ class HistoryRanker(nn.Module):
         if self.training and self.prep["f4_dropout"] > 0:
             drop = torch.rand(c_f.shape[0], 1, device=c_f.device) < self.prep["f4_dropout"]
             c_f = torch.cat([c_f[..., :3], c_f[..., 3:4].masked_fill(drop[..., None], 0.0), c_f[..., 4:]], -1)
+        c_cv = b.get("c_cv")
+        if c_cv is not None and self.training and self.prep["cv_dropout"] > 0:
+            drop = torch.rand(c_cv.shape[:2], device=c_cv.device) < self.prep["cv_dropout"]
+            c_cv = c_cv.masked_fill(drop[..., None], 0.0)
         parts = [c_f, b["c_miss"][..., None], torch.stack([s_user, s_max, s_mean, s_r20], -1)]
-        if "c_cv" in b:
-            parts.append(b["c_cv"])
+        if c_cv is not None:
+            parts.append(c_cv)
         extra = torch.cat(parts, -1)
 
         x = self.item_proj(c_emb) + self.cat(b["c_cat"]) + self.c_extra(extra)
@@ -858,7 +864,7 @@ class HistoryRanker(nn.Module):
             x = x + self.pop(torch.cat([p, feed_relative(p, b["c_mask"])], -1))
         if self.feed_rel:
             base = [c_f, torch.stack([s_user, s_max, s_mean, s_r20], -1)]
-            base += [b[k] for k in ("c_cv", "c_tab") if k in b]
+            base += ([c_cv] if c_cv is not None else []) + ([b["c_tab"]] if "c_tab" in b else [])
             x = x + self.rel(feed_relative(torch.cat(base, -1), b["c_mask"]))
         pos = torch.arange(h_emb.shape[1], device=h_emb.device).clamp_max(self.hist_len - 1)
         hist = self.item_proj(h_emb) + self.cat(b["h_cat"]) + self.h_type(b["h_type"]) + self.h_src(b["h_src"])
