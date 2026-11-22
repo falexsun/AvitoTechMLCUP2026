@@ -240,6 +240,9 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default=None,
     help="Вес головы прода линейно убывает до 0 к этой доле обучения (0.5 — к середине); по умолчанию постоянный.",
 )
+@click.option(
+    "--sid", default=None, help="Семантические ID объявлений: кодбуки CACHE_DIR/<имя>.pt (scripts/build_sid.py)."
+)
 @click.option("--loss-temp", type=float, default=1.0, help="Температура listwise softmax (только --loss softmax).")
 @click.option("--bsl", type=float, default=None, help="τ1 двустороннего softmax (BSL) по позитивам ленты.")
 @click.option(
@@ -306,6 +309,7 @@ def main(
     prod_weight,
     prod_temp,
     prod_decay,
+    sid,
     loss_temp,
     bsl,
     cv_dropout,
@@ -372,6 +376,7 @@ def main(
         mix_val_half=mix_val_half,
         loss_temp=loss_temp,
         bsl=bsl,
+        sid=sid,
     )
 
     t = time.time()

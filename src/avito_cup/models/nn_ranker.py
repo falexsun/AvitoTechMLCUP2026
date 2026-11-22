@@ -783,8 +783,20 @@ class HistoryRanker(nn.Module):
         n_tab: int = len(TAB_FEATURES),
         feed_rel: bool = False,
         prod_head: bool = False,
+        sid: str | None = None,
     ):
         super().__init__()
+        if (
+            sid
+        ):  # семантические ID: коды (c1, c2) по эмбеддингу объявления, обучаемые строки — общие у похожих объявлений
+            cb = torch.load(CACHE_DIR / f"{sid}.pt", weights_only=True)
+            self.register_buffer("sid_c1", cb["c1"].float())
+            self.register_buffer("sid_c2", cb["c2"].float())
+            k1, k2 = len(cb["c1"]), len(cb["c2"])
+            self.sid_e1 = nn.Embedding(k1, dim)
+            self.sid_e2 = nn.Embedding(k1 * k2, dim)
+            for e in (self.sid_e1, self.sid_e2):
+                nn.init.normal_(e.weight, std=0.01)
         self.prep = get_prep(prep)
         self.hist_len = hist_len
         for v in hist_views:
@@ -871,6 +883,9 @@ class HistoryRanker(nn.Module):
         hist = hist + (self.h_spos(b["h_spos"]) if "h_spos" in b else self.h_pos(pos)[None])
         if "h_extra" in b:
             hist = hist + self.h_extra(b["h_extra"])
+        if hasattr(self, "sid_e1"):
+            x = x + self.sid(c_emb)
+            hist = hist + self.sid(h_emb)
         if "c_hid" in b:
             x = x + self.ids(b["c_hid"])
             hist = hist + self.ids(b["h_hid"])
@@ -905,6 +920,17 @@ class HistoryRanker(nn.Module):
         pad[:, 0] = False
         pad[:, 1 : 1 + h_mask.shape[1]] = ~keep
         return pad
+
+    def sid(self, e: torch.Tensor) -> torch.Tensor:
+        """Эмбеддинги семантических кодов для (B, N, 128) нормированных векторов; нулевой вектор (нет эмбеддинга) -> 0."""
+        with torch.no_grad(), torch.autocast(device_type=e.device.type, enabled=False):
+            e = e.float()
+            a1 = (e @ self.sid_c1.T).argmax(-1)
+            r = e - self.sid_c1[a1]
+            a2 = (r @ self.sid_c2.T - 0.5 * (self.sid_c2 * self.sid_c2).sum(1)).argmax(-1)
+            ok = (e.abs().sum(-1) > 0)[..., None]
+        v = self.sid_e1(a1) + self.sid_e2(a1 * len(self.sid_c2) + a2)
+        return v * ok
 
     def ids(self, hid: torch.Tensor) -> torch.Tensor:
         """Сумма двух хеш-строк -> dim. На обучении часть объявлений теряет ID (как новые объявления в test)."""
@@ -1019,4 +1045,5 @@ def build_model(cfg: dict) -> HistoryRanker:
         n_tab=len(TAB_FEATURES) + len(nan_cols),
         feed_rel=cfg.get("feed_rel", False),
         prod_head=cfg.get("prod_weight", 0) > 0,
+        sid=cfg.get("sid"),
     )
