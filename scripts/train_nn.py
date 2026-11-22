@@ -65,6 +65,24 @@ def shape_weights(train: FeedData, val: FeedData, clip: float = 10.0) -> np.ndar
     return w
 
 
+def recency_weights(train: FeedData, files, tau_days: float, floor: float) -> np.ndarray:
+    """Веса лент train по давности: floor + (1 - floor) * exp(-(t_max - t) / tau); среднее = 1.
+
+    Train — 14 дней, val начинается через 2 дня после него, test — ещё через день: свежие ленты ближе к test.
+    """
+    ts = pl.read_parquet(files, columns=["timestamp"])["timestamp"].to_numpy().astype(np.float64)
+    if len(ts) != len(train.feed_id):
+        raise ValueError("число лент timestamp не совпадает с train")
+    age = (ts.max() - ts) / 86400
+    w = floor + (1 - floor) * np.exp(-age / tau_days)
+    w = (w / w.mean()).astype(np.float32)
+    ess = w.sum() ** 2 / (w**2).sum() / len(w)
+    logger.info(
+        f"веса по давности (tau {tau_days} дн., floor {floor}): min {w.min():.2f}, max {w.max():.2f}, эффективная доля {ess:.2f}"
+    )
+    return w
+
+
 def zone_feeds(data: FeedData, zone: str, hist_len: int) -> np.ndarray | None:
     """Индексы лент зоны: long — 100+ кандидатов; active — короче 100, история обрезана до hist_len (т.е. длиннее)."""
     if zone == "all":
@@ -207,10 +225,12 @@ def rescore_model(model_dir: str, workers: int) -> None:
 @click.option("--f4-dropout", type=float, default=0.0, help="Доля лент train с обнулённым f4.")
 @click.option(
     "--feed-weights",
-    type=click.Choice(["none", "val_mh"]),
+    type=click.Choice(["none", "val_mh", "recency"]),
     default="none",
-    help="val_mh — веса лент train p_val/p_train по корзинам (длина ленты, длина истории).",
+    help="val_mh — веса лент train p_val/p_train по корзинам (длина ленты, длина истории); recency — по давности.",
 )
+@click.option("--recency-tau", type=float, default=5.0, help="Масштаб затухания весов по давности, дней.")
+@click.option("--recency-floor", type=float, default=0.1, help="Минимальная доля веса самых старых лент.")
 @click.option("--pt-scores", default=None, help="Скор предобученной модели на вход кандидатам, например pt/<run>.")
 @click.option("--pop", default=None, help="Популярность у других пользователей периода на вход, например pop/v1.")
 @click.option("--feed-rel", is_flag=True, help="Признаки кандидата относительно соседей по ленте (z и отставание).")
@@ -302,6 +322,8 @@ def main(
     nan_flags,
     f4_dropout,
     feed_weights,
+    recency_tau,
+    recency_floor,
     pt_scores,
     pos_tower,
     pop,
@@ -367,6 +389,8 @@ def main(
         hist_views=list(hist_views),
         prep=prep,
         feed_weights=feed_weights,
+        recency_tau=recency_tau,
+        recency_floor=recency_floor,
         pos_tower=pos_tower,
         pos_tower_mode=pos_tower_mode,
         prod_weight=prod_weight,
@@ -395,6 +419,8 @@ def main(
     logger.info(f"данные: train {len(train):,} лент, val {len(val):,} лент, {time.time() - t:.0f} с")
     if feed_weights == "val_mh":
         train.w = shape_weights(train, val)
+    elif feed_weights == "recency":
+        train.w = recency_weights(train, train_list, recency_tau, recency_floor)
     tower = None
     if pos_tower is not None or prod_weight > 0:  # только train: у val/test позиций нет (случайный порядок)
         train.load_positions(train_list)
