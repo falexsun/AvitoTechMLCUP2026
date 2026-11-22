@@ -6,6 +6,7 @@ uv run python scripts/train_nn.py --train-files 512 --epochs 2 --predict
 Лучший по val NDCG чекпоинт сохраняется в outputs/models/<run>/model.pt; val-скоры — в val_scores.parquet (для ансамбля).
 """
 
+import functools
 import time
 from pathlib import Path
 
@@ -239,6 +240,8 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default=None,
     help="Вес головы прода линейно убывает до 0 к этой доле обучения (0.5 — к середине); по умолчанию постоянный.",
 )
+@click.option("--loss-temp", type=float, default=1.0, help="Температура listwise softmax (только --loss softmax).")
+@click.option("--bsl", type=float, default=None, help="τ1 двустороннего softmax (BSL) по позитивам ленты.")
 @click.option(
     "--cv-dropout", type=float, default=0.0, help="Доля кандидатов train с обнулённой co-visitation («холодные»)."
 )
@@ -303,6 +306,8 @@ def main(
     prod_weight,
     prod_temp,
     prod_decay,
+    loss_temp,
+    bsl,
     cv_dropout,
     mix_val,
     mix_val_half,
@@ -365,6 +370,8 @@ def main(
         prod_decay=prod_decay,
         mix_val=mix_val,
         mix_val_half=mix_val_half,
+        loss_temp=loss_temp,
+        bsl=bsl,
     )
 
     t = time.time()
@@ -401,6 +408,8 @@ def main(
     ema_model = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(ema)) if ema else None
     eval_model = ema_model.module if ema_model is not None else model
     loss_fn = LOSSES[loss_name]
+    if loss_name == "softmax" and (loss_temp != 1.0 or bsl is not None):
+        loss_fn = functools.partial(loss_fn, temp=loss_temp, bsl=bsl)
     n_params = sum(p.numel() for p in model.parameters())
     # таблица ID-эмбеддингов — без weight decay: иначе AdamW каждый шаг сжимал бы все 8 млн строк, даже не из батча
     groups = [

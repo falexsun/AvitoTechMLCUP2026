@@ -931,14 +931,24 @@ def prod_loss(scores: torch.Tensor, pos: torch.Tensor, mask: torch.Tensor, temp:
     return -(target * logp).sum(1).mean()
 
 
-def listwise_loss(scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, w=None) -> torch.Tensor:
+def listwise_loss(
+    scores: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, w=None, temp: float = 1.0, bsl: float | None = None
+) -> torch.Tensor:
     """Softmax CE по ленте: среднее -log p(позитив) по позитивам, затем среднее по лентам с позитивами.
 
-    w — веса лент (None — все равны); взвешенное среднее по лентам с позитивами."""
-    logp = F.log_softmax(scores.float().masked_fill(~mask, -1e4), dim=1)
+    w — веса лент (None — все равны); взвешенное среднее по лентам с позитивами.
+    temp — температура softmax (скоры делятся на temp).
+    bsl — температура τ1 двустороннего softmax (BSL, arXiv 2312.12882): вместо среднего log p по позитивам —
+    τ1 · log mean exp(log p / τ1); при τ1 → ∞ это обычное среднее, при малом τ1 вес смещается к «лёгким» позитивам
+    (устойчивость к шумным позитивам). Влияет только на ленты с несколькими позитивами."""
+    logp = F.log_softmax((scores.float() / temp).masked_fill(~mask, -1e4), dim=1)
     pos = target * mask
     n_pos = pos.sum(1)
-    per_feed = -(logp * pos).sum(1) / n_pos.clamp_min(1)
+    if bsl is None:
+        per_feed = -(logp * pos).sum(1) / n_pos.clamp_min(1)
+    else:
+        lp = (logp / bsl).masked_fill(pos <= 0, -1e4)
+        per_feed = -bsl * (torch.logsumexp(lp, 1) - torch.log(n_pos.clamp_min(1)))
     has = n_pos > 0
     if not has.any():
         return scores.sum() * 0
