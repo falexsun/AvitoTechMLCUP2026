@@ -20,7 +20,8 @@ from torch import nn
 
 from avito_cup.data import EMB_DIM, load_item_embeddings
 from avito_cup.features.history import FEATURES as HIST_FEATURES
-from avito_cup.features.history import RELATIVE_BASE
+from avito_cup.features.history import RELATIVE_BASE, SAMECAT_FEATURES
+from avito_cup.features.item_stats import ITEM_FEATURES
 from avito_cup.paths import CACHE_DIR
 
 HIST_LEN = 128
@@ -33,6 +34,20 @@ TAB_FEATURES = [
     *HIST_FEATURES,
     *[f"{c}_{s}" for c in RELATIVE_BASE for s in ("rank", "dmean")],
 ]
+# v2: + сходства с историей своей категории, статистики объявления по train (out-of-fold) и частота в своём сплите
+_REL_V2_EXTRA = ["f2", "f3", "f4", "f5", "hc_cos_max", "it_ctr", "it_posn", "it_split_freq"]
+TAB_FEATURES_V2 = [
+    *TAB_FEATURES,
+    *SAMECAT_FEATURES,
+    *ITEM_FEATURES,
+    *[f"{c}_{s}" for c in _REL_V2_EXTRA for s in ("rank", "dmean")],
+]
+
+
+def tab_features(version: str | None) -> list[str]:
+    return TAB_FEATURES_V2 if version == "v2" else TAB_FEATURES
+
+
 CAT_TOKENS = 16  # сколько категорий истории (самых частых) превращаем в токены-агрегаты
 N_CATS = 64  # category_id < 64 во всех сплитах
 N_TYPES = 16
@@ -362,7 +377,7 @@ class FeedData:
         self.c_f = np.stack([flat(c, np.float32) for c in F_COLS], 1)
         self.c_cv = self._load_covis(covis, split) if covis else None
         self.tab_stats = tab_stats
-        self.c_nan, self.n_tab, self.rg = None, len(TAB_FEATURES), None
+        self.c_nan, self.n_tab, self.rg = None, len(tab_features(tab)), None
         self.c_tab = self._load_tab(tab, split, files) if tab else None
         self.soft = None  # мягкие цели учителя (дистилляция), см. set_soft_targets
         self.target = flat("target", np.int8) if split != "test" else None
@@ -407,8 +422,10 @@ class FeedData:
         Статистики стандартизации считаются на train (по первым файлам) и передаются в val/test через tab_stats.
         """
 
+        feats = tab_features(version)
+
         def read(f):
-            t = pl.read_parquet(CACHE_DIR / version / split / Path(f).name, columns=["item_id", *TAB_FEATURES])
+            t = pl.read_parquet(CACHE_DIR / version / split / Path(f).name, columns=["item_id", *feats])
             return t["item_id"].to_numpy(), t.drop("item_id").fill_nan(None).to_numpy().astype(np.float32)
 
         prep = self.prep
@@ -441,9 +458,9 @@ class FeedData:
             raise ValueError(f"{len(nan_cols)} групп пропусков — не помещаются в uint16")
         # флаги пропусков — битовой маской (2 байта на кандидата вместо 2 байт на флаг)
         self.c_nan = np.zeros(self.m_off[-1], dtype=np.uint16) if nan_cols else None
-        self.n_tab = len(TAB_FEATURES) + len(nan_cols)
+        self.n_tab = len(feats) + len(nan_cols)
         bit = (np.uint16(1) << np.arange(len(nan_cols), dtype=np.uint16)) if nan_cols else None
-        out = np.empty((self.m_off[-1], len(TAB_FEATURES)), dtype=np.float16)
+        out = np.empty((self.m_off[-1], len(feats)), dtype=np.float16)
         off = 0
         for f in files:
             ids, x = read(f)
@@ -1068,7 +1085,7 @@ def build_model(cfg: dict) -> HistoryRanker:
         id_dropout=cfg.get("id_dropout", 0.2),
         hist_views=tuple(cfg.get("hist_views", ())),
         prep=cfg.get("prep"),
-        n_tab=len(TAB_FEATURES) + len(nan_cols),
+        n_tab=len(tab_features(cfg.get("tab"))) + len(nan_cols),
         feed_rel=cfg.get("feed_rel", False),
         prod_head=cfg.get("prod_weight", 0) > 0,
         sid=cfg.get("sid"),
