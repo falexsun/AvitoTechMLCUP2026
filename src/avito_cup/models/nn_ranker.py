@@ -948,8 +948,26 @@ def distill_loss(scores: torch.Tensor, soft: torch.Tensor, mask: torch.Tensor, t
     return -(t * logp * mask).sum(1).mean()
 
 
-def prod_loss(scores: torch.Tensor, pos: torch.Tensor, mask: torch.Tensor, temp: float = 10.0) -> torch.Tensor:
-    """ListNet к ранжированию прода: цель ∝ exp(−(pos − min pos ленты) / temp) — верх выдачи прода."""
+def prod_loss(
+    scores: torch.Tensor,
+    pos: torch.Tensor,
+    mask: torch.Tensor,
+    temp: float = 10.0,
+    tail: bool = False,
+    clicks: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """ListNet к ранжированию прода: цель ∝ exp(−(pos − min pos ленты) / temp) — верх выдачи прода.
+
+    tail=True — конец выдачи: цель ∝ exp(−(max pos ленты − pos) / temp). Показы в train обрываются около клика,
+    поэтому «что прод поставил бы последним» указывает на позитив и в перемешанных val/test. clicks — позитивы
+    исключаются из цели (голова учит порядок прода, а не клики)."""
+    if tail:
+        p = pos.float().masked_fill(~mask, -1e4)
+        rel = (p.max(1, keepdim=True).values - p) / temp
+        m = mask if clicks is None else mask & (clicks <= 0)
+        target = torch.softmax((-rel).masked_fill(~m, -1e4), 1)
+        logp = torch.log_softmax(scores.float().masked_fill(~mask, -1e4), 1)
+        return -(target * logp).sum(1)[m.any(1)].mean()
     p = pos.float().masked_fill(~mask, 1e4)
     rel = (p - p.min(1, keepdim=True).values) / temp
     target = torch.softmax((-rel).masked_fill(~mask, -1e4), 1)

@@ -260,6 +260,9 @@ def rescore_model(model_dir: str, workers: int) -> None:
 @click.option("--prod-weight", type=float, default=0.0, help="Вес второй головы: ранжирование прода (pos в train).")
 @click.option("--prod-temp", type=float, default=10.0, help="Температура цели головы прода (в позициях).")
 @click.option(
+    "--prod-tail", is_flag=True, help="Голова прода учит конец выдачи (что прод поставил бы последним), без позитивов."
+)
+@click.option(
     "--prod-decay",
     type=float,
     default=None,
@@ -336,6 +339,7 @@ def main(
     pos_tower_mode,
     prod_weight,
     prod_temp,
+    prod_tail,
     prod_decay,
     sid,
     loss_temp,
@@ -402,6 +406,7 @@ def main(
         pos_tower_mode=pos_tower_mode,
         prod_weight=prod_weight,
         prod_temp=prod_temp,
+        prod_tail=prod_tail,
         prod_decay=prod_decay,
         mix_val=mix_val,
         mix_val_half=mix_val_half,
@@ -516,7 +521,9 @@ def main(
                 loss = loss + cat_loss * listwise_loss(scores, b["target"], cm, **({"w": b["w"]} if "w" in b else {}))
             prod_w = prod_weight * (max(0.0, 1 - step / (prod_decay * total)) if prod_decay else 1.0)
             if prod_w > 0:
-                loss = loss + prod_w * prod_loss(model.last_prod, b["c_pos"], b["c_mask"], prod_temp)
+                loss = loss + prod_w * prod_loss(
+                    model.last_prod, b["c_pos"], b["c_mask"], prod_temp, prod_tail, b["target"]
+                )
             if kd_iter is not None and i % kd_every == 0:
                 kb = next(kd_iter)
                 kb.pop("rows")
