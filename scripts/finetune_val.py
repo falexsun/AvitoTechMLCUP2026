@@ -93,7 +93,8 @@ def feed_ndcg(d, s, ids):
 @click.option("--epochs", type=int, default=2)
 @click.option("--lr", type=float, default=1e-4)
 @click.option("--final", is_flag=True, help="Дообучить на всём val и посчитать скоры test.")
-def main(model_dir: Path, epochs: int, lr: float, final: bool):
+@click.option("--suffix", default="ft", help="Имена файлов --final: test_scores_<suffix>.parquet, model_<suffix>.pt.")
+def main(model_dir: Path, epochs: int, lr: float, final: bool, suffix: str):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(model_dir / "model.pt", weights_only=True)
     cfg = ckpt["cfg"]
@@ -126,9 +127,9 @@ def main(model_dir: Path, epochs: int, lr: float, final: bool):
         test = data("test", cfg)
         s = scores(m, test, np.arange(len(test)), device)
         rows = {"feed_id": np.repeat(test.feed_id, np.diff(test.m_off)), "item_id": test.item_id, "score": s}
-        pl.DataFrame(rows).write_parquet(model_dir / "test_scores_ft.parquet")
-        torch.save({"model": m.state_dict(), "cfg": cfg}, model_dir / "model_ft.pt")
-        logger.info(f"дообученная на всём val модель -> {model_dir / 'test_scores_ft.parquet'}")
+        pl.DataFrame(rows).write_parquet(model_dir / f"test_scores_{suffix}.parquet")
+        torch.save({"model": m.state_dict(), "cfg": cfg}, model_dir / f"model_{suffix}.pt")
+        logger.info(f"дообученная на всём val модель -> {model_dir / f'test_scores_{suffix}.parquet'}")
 
 
 if __name__ == "__main__":
