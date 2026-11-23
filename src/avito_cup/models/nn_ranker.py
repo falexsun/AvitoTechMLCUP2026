@@ -984,6 +984,14 @@ def listwise_loss(
     return (per_feed[has] * w).sum() / w.sum().clamp_min(1e-6)
 
 
+def same_cat_mask(target: torch.Tensor, mask: torch.Tensor, c_cat: torch.Tensor) -> torch.Tensor:
+    """Маска кандидатов, у которых категория совпадает с категорией хотя бы одного позитива ленты."""
+    cat = c_cat.clamp(0, N_CATS - 1)
+    pc = torch.zeros(cat.shape[0], N_CATS, device=cat.device)
+    pc.scatter_add_(1, cat, (target * mask).float())
+    return mask & (pc.gather(1, cat) > 0)
+
+
 def softmax_bce_loss(scores, target, mask, bce_weight: float = 0.3):
     """Listwise softmax + поточечный BCE (калибровка «насколько вообще кликабельно» поверх порядка)."""
     bce = F.binary_cross_entropy_with_logits(scores.float()[mask], target[mask])

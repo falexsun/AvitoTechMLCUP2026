@@ -29,7 +29,9 @@ from avito_cup.models.nn_ranker import (
     build_model,
     distill_loss,
     get_prep,
+    listwise_loss,
     prod_loss,
+    same_cat_mask,
 )
 from avito_cup.paths import MODELS_DIR, SUBMISSIONS_DIR
 from avito_cup.submission import save_submission
@@ -229,6 +231,9 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default="none",
     help="val_mh — веса лент train p_val/p_train по корзинам (длина ленты, длина истории); recency — по давности.",
 )
+@click.option(
+    "--cat-loss", type=float, default=0.0, help="Вес второго softmax только по кандидатам категории позитива."
+)
 @click.option("--recency-tau", type=float, default=5.0, help="Масштаб затухания весов по давности, дней.")
 @click.option("--recency-floor", type=float, default=0.1, help="Минимальная доля веса самых старых лент.")
 @click.option("--pt-scores", default=None, help="Скор предобученной модели на вход кандидатам, например pt/<run>.")
@@ -324,6 +329,7 @@ def main(
     feed_weights,
     recency_tau,
     recency_floor,
+    cat_loss,
     pt_scores,
     pos_tower,
     pop,
@@ -391,6 +397,7 @@ def main(
         feed_weights=feed_weights,
         recency_tau=recency_tau,
         recency_floor=recency_floor,
+        cat_loss=cat_loss,
         pos_tower=pos_tower,
         pos_tower_mode=pos_tower_mode,
         prod_weight=prod_weight,
@@ -504,6 +511,9 @@ def main(
             if tower is not None:
                 scores = scores + tower(b)
             loss = loss_fn(scores, b["target"], b["c_mask"], **({"w": b["w"]} if "w" in b else {}))
+            if cat_loss > 0:
+                cm = same_cat_mask(b["target"], b["c_mask"], b["c_cat"])
+                loss = loss + cat_loss * listwise_loss(scores, b["target"], cm, **({"w": b["w"]} if "w" in b else {}))
             prod_w = prod_weight * (max(0.0, 1 - step / (prod_decay * total)) if prod_decay else 1.0)
             if prod_w > 0:
                 loss = loss + prod_w * prod_loss(model.last_prod, b["c_pos"], b["c_mask"], prod_temp)
