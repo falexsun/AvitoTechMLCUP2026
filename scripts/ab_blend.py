@@ -5,6 +5,7 @@
 val тут справочно) и пишет outputs/submissions/ab_<имя>_w<a>.parquet.
 
 uv run python scripts/ab_blend.py --a 0.2 s301=<папка модели> ptv2=<папка модели>
+Несколько папок через запятую (имя=папка1,папка2) — X = среднее их z-оценок.
 """
 
 import json
@@ -38,6 +39,13 @@ def z(path: str, name: str) -> pl.DataFrame:
     )
 
 
+class ZX:
+    @staticmethod
+    def over_f(f: str) -> pl.Expr:
+        x = pl.col("x")
+        return ((x - x.mean().over(f)) / (x.std().over(f) + 1e-6)).fill_nan(0).alias("x")
+
+
 @click.command()
 @click.option("--a", type=float, default=0.2, help="Доля модели X.")
 @click.option("--test-file", default="test_scores_ft.parquet", help="Скоры test в папке модели.")
@@ -63,12 +71,29 @@ def main(a: float, test_file: str, models: tuple[str, ...]):
     test = z(f"outputs/submissions/{BASE}.parquet", "r20")
     n0 = len(test)
     for spec in models:
-        name, d = spec.split("=")
-        v = base.join(z(f"{d}/val_scores.parquet", "x"), on=["feed_id", "item_id"], how="left")["x"].fill_null(0)
-        v = v.to_numpy()
+        name, dirs = spec.split("=")
+        dirs = dirs.split(",")
+        v = np.mean(
+            [
+                base.join(z(f"{d}/val_scores.parquet", "x"), on=["feed_id", "item_id"], how="left")["x"]
+                .fill_null(0)
+                .to_numpy()
+                for d in dirs
+            ],
+            axis=0,
+        )
+        if len(dirs) > 1:  # среднее снова в z внутри ленты, чтобы доля a значила то же, что у одной модели
+            v = pl.DataFrame({"f": fid, "x": v}).select(ZX.over_f("f"))["x"].to_numpy()
         one, mix = ndcg_per_feed(fid, tgt, v).mean(), ndcg_per_feed(fid, tgt, (1 - a) * r20v + a * v).mean()
-        t = test.join(z(f"{d}/{test_file}", "x"), on=["feed_id", "item_id"], how="left")
-        assert len(t) == n0 and t["x"].null_count() == 0, f"{name}: не совпали строки test"
+        t = test
+        for i, d in enumerate(dirs):
+            t = t.join(z(f"{d}/{test_file}", f"x{i}"), on=["feed_id", "item_id"], how="left")
+        assert len(t) == n0 and all(
+            t[f"x{i}"].null_count() == 0 for i in range(len(dirs))
+        ), f"{name}: не совпали строки test"
+        t = t.with_columns(pl.mean_horizontal([f"x{i}" for i in range(len(dirs))]).alias("x"))
+        if len(dirs) > 1:
+            t = t.with_columns(ZX.over_f("feed_id"))
         out = Path(f"outputs/submissions/ab_{name}_w{int(a * 100):02d}.parquet")
         t.select(
             "feed_id", "item_id", ((1 - a) * pl.col("r20") + a * pl.col("x")).cast(pl.Float32).alias("score")
