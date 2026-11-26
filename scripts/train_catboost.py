@@ -39,7 +39,8 @@ def load_frame(version: str, split: str, features: list[str], n_files: int | Non
     data_cfg = data_cfg or {}
     extra = {}
     for name in data_cfg.get("extra", []):
-        files = sorted((CACHE_DIR / name / split).glob("*.parquet"))
+        single = CACHE_DIR / name / f"{split}.parquet"  # таблица одним файлом (build_pop.py, build_hist_counts.py)
+        files = [single] if single.exists() else sorted((CACHE_DIR / name / split).glob("*.parquet"))
         if not files:
             raise FileNotFoundError(f"Нет таблицы признаков {CACHE_DIR / name / split}")
         names = [c for c in pl.read_parquet_schema(files[0]) if c in features]

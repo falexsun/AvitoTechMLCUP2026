@@ -17,6 +17,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "scikit-learn>=1.5",
     "tqdm>=4.66",
+    "numba==0.60.0",
 ]
 
 [project.optional-dependencies]
