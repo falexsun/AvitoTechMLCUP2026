@@ -71,9 +71,12 @@ _HASH_B = np.array([0x165667B1, 0x27D4EB2F], dtype=np.uint64)
 #                  (без связей и популярности в графе — 19% кандидатов train, 45% val, 52% test)
 #   pt_scores    — скор предобученной модели «следующий контакт» как вход кандидата (CACHE_DIR/<имя>/<сплит>.parquet,
 #                  считает scripts/pretrain_scores.py); на вход — z-оценка внутри ленты и отставание от лучшего
+#   extra        — таблицы признаков кандидата CACHE_DIR/<имя>/<сплит>.parquet через запятую (все колонки, кроме
+#                  feed_id / item_id): стандартизация по train (буферы модели), клип ±6, + относительно ленты,
+#                  своя ветка MLP с нулевым последним слоем — старт ровно с модели без них
 PREP_DEFAULTS = dict(
     dedup=False, stream_pos=False, clean_codes=False, tab_transform="std", nan_flags=False, f4_dropout=0.0, pop=None,
-    pt_scores=None, cv_dropout=0.0,
+    pt_scores=None, cv_dropout=0.0, extra=None,
 )  # fmt: skip
 TRAIN_ONLY_SOURCES = (28, 30)
 TRAIN_ONLY_HIST_CATS = (1,)
@@ -401,6 +404,7 @@ class FeedData:
         self.w = None  # веса лент для лосса (train_nn --feed-weights)
         self.c_ps = self._load_pt_scores(prep["pt_scores"], split) if prep["pt_scores"] else None
         self.c_pop = self._load_pop(prep["pop"], split) if prep["pop"] else None
+        self.c_ext = load_extra(prep.get("extra"), split, self.feed_id, self.m_off, self.item_id)
         self.c_pos = self.c_rpos = None  # позиция в продовой выдаче (только train), см. load_positions
 
     def load_positions(self, files) -> None:
@@ -602,6 +606,61 @@ def _tab_rows(d, rows: np.ndarray) -> np.ndarray:
 H_EXTRA = N_TYPES + 3  # маска типов, log1p(число событий), позиции самого свежего и самого старого
 HIST_POS_MAX = 256  # позиции событий истории < 256
 POP_FEATS = ["pop_act", "pop_view", "pop_any"]  # scripts/build_pop.py
+EXTRA_CLIP = 6.0
+
+
+def extra_names(extra: str | None) -> list[tuple[str, tuple[str, ...]]]:
+    """'a/v1,b/v1:nd_|hn_' -> [(a/v1, ()), (b/v1, (nd_, hn_))]: после двоеточия — префиксы нужных колонок."""
+    out = []
+    for item in (extra or "").split(","):
+        if item:
+            name, _, pref = item.partition(":")
+            out.append((name, tuple(p for p in pref.split("|") if p)))
+    return out
+
+
+def _extra_cols(name: str, prefixes: tuple[str, ...], schema) -> list[str]:
+    cols = [c for c in schema if c not in ("feed_id", "item_id")]
+    return [c for c in cols if not prefixes or c.startswith(prefixes)]
+
+
+def extra_columns(extra: str | None) -> list[str]:
+    """Колонки таблиц --extra (по схеме val.parquet) в порядке входа сети."""
+    cols = []
+    for name, pref in extra_names(extra):
+        cols += _extra_cols(name, pref, pl.read_parquet_schema(CACHE_DIR / name / "val.parquet"))
+    return cols
+
+
+def load_extra(extra: str | None, split: str, feed_id, m_off, item_id) -> np.ndarray | None:
+    """(кандидаты, len(extra_columns)) float16 (память: на train это сотни млн строк) в порядке кандидатов лент;
+    нет строки — ошибка, NaN -> 0."""
+    names = extra_names(extra)
+    if not names:
+        return None
+    keys = pl.DataFrame({"feed_id": np.repeat(feed_id, np.diff(m_off)), "item_id": item_id})
+    parts = []
+    for name, pref in names:
+        tab = pl.scan_parquet(CACHE_DIR / name / f"{split}.parquet")
+        cols = _extra_cols(name, pref, tab.collect_schema())
+        tab = (
+            tab.select("feed_id", "item_id", *cols)
+            .with_columns(pl.col("feed_id").cast(keys["feed_id"].dtype), pl.col("item_id").cast(keys["item_id"].dtype))
+            .join(keys.lazy().select("feed_id").unique(), on="feed_id", how="semi")
+            .unique(["feed_id", "item_id"])
+            .collect()
+        )
+        out = keys.join(tab, on=["feed_id", "item_id"], how="left")
+        del tab
+        if out[cols[0]].null_count():
+            raise ValueError(f"{name}/{split}: нет значений для {out[cols[0]].null_count():,} кандидатов")
+        parts.append(
+            np.clip(np.nan_to_num(out.select(pl.col(cols).cast(pl.Float32)).to_numpy()), -6e4, 6e4).astype(np.float16)
+        )
+        del out
+    return np.concatenate(parts, 1)
+
+
 POS_MAX = 300  # позиции в продовой выдаче train: 0..299
 RPOS_MAX = 64  # расстояние до конца ленты: дальше 63 — одна корзина
 
@@ -715,6 +774,11 @@ class Collate:
             **(
                 {"c_pop": pad((b, mm, len(POP_FEATS)), d.c_pop[c_rows], c_b, c_p, np.float32)}
                 if d.c_pop is not None
+                else {}
+            ),
+            **(
+                {"c_ext": pad((b, mm, d.c_ext.shape[1]), d.c_ext[c_rows], c_b, c_p, np.float32)}
+                if getattr(d, "c_ext", None) is not None
                 else {}
             ),
             **(
@@ -846,6 +910,13 @@ class HistoryRanker(nn.Module):
         if self.prep["pop"]:  # популярность: сами значения (плотность выборки как в test) + относительно ленты
             k = len(POP_FEATS)
             self.pop = nn.Sequential(nn.Linear(3 * k, dim), nn.GELU(), nn.Linear(dim, dim))
+        n_ext = len(extra_columns(self.prep.get("extra")))
+        if n_ext:  # --extra: z по train (буферы ставит train_nn) + относительно ленты; последний слой — нули
+            self.register_buffer("ext_mu", torch.zeros(n_ext))
+            self.register_buffer("ext_sd", torch.ones(n_ext))
+            self.ext = nn.Sequential(nn.Linear(3 * n_ext, dim), nn.GELU(), nn.Linear(dim, dim))
+            nn.init.zeros_(self.ext[-1].weight)
+            nn.init.zeros_(self.ext[-1].bias)
         if feed_rel:  # «кандидат относительно соседей по ленте»: z-оценка и отставание от лучшего, по каждому признаку
             n_base = len(F_COLS) + 4 + (len(COVIS_NN) if covis else 0) + (n_tab if tab else 0)
             self.rel = nn.Sequential(nn.Linear(2 * n_base, dim), nn.GELU(), nn.Linear(dim, dim))
@@ -901,6 +972,9 @@ class HistoryRanker(nn.Module):
         if "c_pop" in b:
             p = b["c_pop"]
             x = x + self.pop(torch.cat([p, feed_relative(p, b["c_mask"])], -1))
+        if "c_ext" in b:
+            z = ((b["c_ext"] - self.ext_mu) / self.ext_sd).clamp(-EXTRA_CLIP, EXTRA_CLIP)
+            x = x + self.ext(torch.cat([z, feed_relative(z, b["c_mask"])], -1))
         if self.feed_rel:
             base = [c_f, torch.stack([s_user, s_max, s_mean, s_r20], -1)]
             base += ([c_cv] if c_cv is not None else []) + ([b["c_tab"]] if "c_tab" in b else [])
