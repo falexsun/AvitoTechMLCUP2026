@@ -56,11 +56,17 @@ def load_frame(version: str, split: str, features: list[str], n_files: int | Non
         cols.append("pos")
     df = pl.read_parquet(cached_files(version, split, n_files), columns=list(dict.fromkeys(cols)))
     for files, names in extra.values():
-        tab = pl.read_parquet(files, columns=["feed_id", "item_id", *names]).unique(["feed_id", "item_id"])
-        tab = tab.with_columns(pl.col("feed_id").cast(df["feed_id"].dtype), pl.col("item_id").cast(df["item_id"].dtype))
-        df = df.join(
-            tab.join(df.select("feed_id").unique(), on="feed_id", how="semi"), on=["feed_id", "item_id"], how="left"
+        # ленивое чтение с фильтром по лентам выборки: таблица одним файлом на весь train не влезает в RAM целиком
+        feeds = df.select(pl.col("feed_id").unique()).lazy()
+        tab = (
+            pl.scan_parquet(files)
+            .select("feed_id", "item_id", *names)
+            .with_columns(pl.col("feed_id").cast(df["feed_id"].dtype), pl.col("item_id").cast(df["item_id"].dtype))
+            .join(feeds, on="feed_id", how="semi")
+            .unique(["feed_id", "item_id"])
+            .collect()
         )
+        df = df.join(tab, on=["feed_id", "item_id"], how="left")
         missing = df[names[0]].null_count()
         if missing:
             raise ValueError(f"{split}: нет значений {names[0]} для {missing:,} кандидатов")
