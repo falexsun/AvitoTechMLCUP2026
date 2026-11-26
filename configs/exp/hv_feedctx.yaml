@@ -1,0 +1,155 @@
+# Эталон + контекст ленты nd/hn/hs/ht (семейства 3+4)
+cat_features: []
+data:
+  extra:
+  - covis/w5_q64
+  - feedctx/v1
+  train_files: 64
+  version: v2
+features:
+- f1
+- f2
+- f3
+- f4
+- f5
+- category_id
+- emb_dot
+- emb_cosine
+- emb_missing
+- h_cos_max
+- h_cos_mean
+- h_cos_top5
+- h_cos_wmean
+- h_cos_max_r5
+- h_cos_max_r20
+- h_cos_max_r50
+- h_cos_mean_r5
+- h_cos_mean_r20
+- h_cos_mean_r50
+- h_cos_max_view
+- h_cos_max_act
+- h_cos_mean_act
+- h_cos_max_t2
+- h_cos_max_t3
+- h_cos_max_t4
+- h_argmax_pos
+- h_prof_cos
+- h_prof_act_cos
+- h_prof_r20_cos
+- h_n_sim75
+- h_n_sim90
+- h_cat_cnt
+- h_cat_share
+- h_cat_cnt_act
+- h_cat_share_act
+- h_cat_cnt_r20
+- h_cat_first_pos
+- M
+- H
+- H_emb
+- h_act_share
+- h_n_cats
+- feed_cat_share
+- ue_zero
+- emb_cosine_rank
+- emb_cosine_dmean
+- h_cos_max_rank
+- h_cos_max_dmean
+- h_cos_wmean_rank
+- h_cos_wmean_dmean
+- h_cos_mean_r20_rank
+- h_cos_mean_r20_dmean
+- h_prof_cos_rank
+- h_prof_cos_dmean
+- h_cat_share_rank
+- h_cat_share_dmean
+- f1_rank
+- f1_dmean
+- hc_cos_max
+- hc_cos_mean
+- hc_cos_max_r20
+- hc_cos_max_act
+- hc_argmax_pos
+- it_ctr
+- it_posn
+- it_shows_log
+- it_split_freq
+- f2_rank
+- f2_dmean
+- f3_rank
+- f3_dmean
+- f4_rank
+- f4_dmean
+- f5_rank
+- f5_dmean
+- hc_cos_max_rank
+- hc_cos_max_dmean
+- it_ctr_rank
+- it_ctr_dmean
+- it_posn_rank
+- it_posn_dmean
+- it_split_freq_rank
+- it_split_freq_dmean
+- cv_sum
+- cv_wsum
+- cv_max
+- cv_n
+- cv_norm
+- cv_pop_log
+- cv_wsum_rank
+- cv_norm_rank
+- nd_max
+- nd_knn_u
+- nd_knn_h
+- nd_knn_f1
+- nd_knn_u_dev
+- nd_knn_h_dev
+- nd_top5u
+- nd_top5h
+- nd_ucent
+- nd_hcent
+- hn_top1w
+- hn_rrw
+- hn_bestrk
+- hn_margin
+- hn_soft05
+- hn_e1_rrw
+- hs_t10
+- hs_k128
+- hs_e1
+- hs_mutual
+- ht_max1
+- ht_max2
+- ht_max3
+- ht_max4
+- ht_max5
+- ht_max6
+- ht_max7
+- ht_max8
+- ht_max9
+- ht_max10
+- ht_n1
+- ht_n2
+- ht_n3
+- ht_n4
+- ht_n5
+- ht_n6
+- ht_n7
+- ht_n8
+- ht_n9
+- ht_n10
+- fc_noemb
+model:
+  devices: '0'
+  early_stopping_rounds: 100
+  eval_metric: NDCG:type=Base
+  gpu_ram_part: 0.3
+  iterations: 4000
+  l2_leaf_reg: 5
+  learning_rate: 0.15
+  loss_function: YetiRank
+  task_type: GPU
+  thread_count: 10
+  verbose: 100
+name: hv_feedctx
+seed: 666
