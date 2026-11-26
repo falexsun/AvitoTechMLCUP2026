@@ -204,6 +204,13 @@ def rescore_model(model_dir: str, workers: int) -> None:
     help="Только ленты с чётным (a) или нечётным (b) feed_id — для проверки на val по половинам.",
 )
 @click.option("--kd-weight", type=float, default=0.5)
+@click.option(
+    "--kd-train",
+    default=None,
+    help="Средние логиты учителей на лентах train (score_teachers.py, .npy): лосс (1 − a) · клики + a · KL к учителю.",
+)
+@click.option("--kd-train-weight", type=float, default=0.5, help="a для --kd-train (у hivaze 0.5).")
+@click.option("--kd-train-temp", type=float, default=1.0, help="Температура softmax учителя и ученика для --kd-train.")
 @click.option("--kd-every", type=int, default=4, help="Шаг дистилляции раз в N шагов обучения.")
 @click.option(
     "--half",
@@ -336,6 +343,9 @@ def main(
     kd_every,
     distill_split,
     distill_half,
+    kd_train,
+    kd_train_weight,
+    kd_train_temp,
     init_from,
     item_ids,
     id_dropout,
@@ -412,6 +422,9 @@ def main(
         kd_every=kd_every,
         distill_split=distill_split,
         distill_half=distill_half,
+        kd_train=kd_train,
+        kd_train_weight=kd_train_weight,
+        kd_train_temp=kd_train_temp,
         init=str(init_from) if init_from else None,
         zone=zone,
         feed_rel=feed_rel,
@@ -453,6 +466,13 @@ def main(
         impression_files("val"), "val", hist_len, cat_tokens, covis, tab, train.tab_stats, item_ids, prep=prep
     )
     logger.info(f"данные: train {len(train):,} лент, val {len(val):,} лент, {time.time() - t:.0f} с")
+    if kd_train:  # мягкие цели учителей на тех же лентах train, в том же порядке
+        soft = np.load(kd_train)
+        feeds = np.load(kd_train.replace(".npy", "_feeds.npy"))
+        if len(soft) != train.m_off[-1] or not np.array_equal(feeds, train.feed_id):
+            raise ValueError(f"{kd_train}: порядок лент или кандидатов не совпадает с train")
+        train.soft = soft.astype(np.float32)
+        logger.info(f"дистилляция на train: {kd_train}, вес {kd_train_weight}, температура {kd_train_temp}")
     if feed_weights == "val_mh":
         train.w = shape_weights(train, val)
     elif feed_weights == "recency":
@@ -574,6 +594,9 @@ def main(
             if tower is not None:
                 scores = scores + tower(b)
             loss = loss_fn(scores, b["target"], b["c_mask"], **({"w": b["w"]} if "w" in b else {}))
+            if kd_train:
+                kd = distill_loss(scores, b["soft"], b["c_mask"], kd_train_temp) * kd_train_temp**2
+                loss = (1 - kd_train_weight) * loss + kd_train_weight * kd
             if cat_loss > 0:
                 cm = same_cat_mask(b["target"], b["c_mask"], b["c_cat"])
                 loss = loss + cat_loss * listwise_loss(scores, b["target"], cm, **({"w": b["w"]} if "w" in b else {}))
