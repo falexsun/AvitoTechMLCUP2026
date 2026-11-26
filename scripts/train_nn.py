@@ -253,6 +253,7 @@ def rescore_model(model_dir: str, workers: int) -> None:
     default="onecycle",
     help="wsd — разогрев 500 шагов, постоянный lr, на последних 20% спад до 0.03 · lr (форма sqrt).",
 )
+@click.option("--save-epochs", default="", help="Сохранить чекпоинт в конце этих эпох, через запятую (model_e<N>.pt).")
 @click.option("--tab-ple", type=int, default=0, help="Кусочно-линейное кодирование табличных признаков: число корзин.")
 @click.option("--feed-rel", is_flag=True, help="Признаки кандидата относительно соседей по ленте (z и отставание).")
 @click.option(
@@ -358,6 +359,7 @@ def main(
     prod_tail,
     optim,
     sched_name,
+    save_epochs,
     tab_ple,
     prod_decay,
     sid,
@@ -619,6 +621,20 @@ def main(
                 if m["ndcg"] > best or (mix_val > 0 and mix_val_half == "all"):  # val в обучении — берём последний шаг
                     best, best_scores = m["ndcg"], s
                     torch.save({"model": eval_model.state_dict(), "cfg": cfg}, out_dir / "model.pt")
+                if i == len(dl) and str(epoch + 1) in save_epochs.split(","):
+                    # веса для оценки (EMA, если есть) + сырые веса и состояния оптимизаторов — для отдельного спада lr
+                    torch.save(
+                        {
+                            "model": eval_model.state_dict(),
+                            "raw": model.state_dict(),
+                            "opts": [o.state_dict() for o in opts],
+                            "cfg": cfg,
+                            "epoch": epoch + 1,
+                            "ndcg": m["ndcg"],
+                        },
+                        out_dir / f"model_e{epoch + 1}.pt",
+                    )
+                    logger.info(f"чекпоинт эпохи {epoch + 1}: val {m['ndcg']:.4f} -> model_e{epoch + 1}.pt")
 
     pl.DataFrame(
         {"feed_id": np.repeat(val.feed_id, np.diff(val.m_off)), "item_id": val.item_id, "score": best_scores}
