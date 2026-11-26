@@ -798,6 +798,7 @@ class HistoryRanker(nn.Module):
         hist_views: tuple[str, ...] = (),
         prep: dict | None = None,
         n_tab: int = len(TAB_FEATURES),
+        tab_ple: int = 0,
         feed_rel: bool = False,
         prod_head: bool = False,
         sid: str | None = None,
@@ -832,8 +833,13 @@ class HistoryRanker(nn.Module):
         self.cat = nn.Embedding(N_CATS, dim)
         # f1..f5, missing, 4 «ручных» сходства (+ признаки co-visitation)
         self.c_extra = nn.Linear(len(F_COLS) + 1 + 4 + (len(COVIS_NN) if covis else 0), dim)
+        self.tab_ple = tab_ple if tab else 0
         if tab:  # гибрид: все табличные признаки CatBoost через небольшой MLP
-            self.tab = nn.Sequential(nn.Linear(n_tab, dim), nn.GELU(), nn.Linear(dim, dim))
+            # tab_ple > 0 — кусочно-линейное кодирование по квантильным корзинам (Gorishniy 2022): признак -> K значений
+            # «насколько заполнена корзина k»; границы — квантили train (буфер, ставит train_nn, хранится в чекпоинте)
+            if self.tab_ple:
+                self.register_buffer("ple_edges", torch.zeros(n_tab, tab_ple + 1))
+            self.tab = nn.Sequential(nn.Linear(n_tab * max(tab_ple, 1), dim), nn.GELU(), nn.Linear(dim, dim))
         self.feed_rel = feed_rel
         if self.prep["pt_scores"]:  # скор предобученной модели: z-оценка внутри ленты и отставание от лучшего
             self.ps = nn.Sequential(nn.Linear(2, dim), nn.GELU(), nn.Linear(dim, dim))
@@ -885,7 +891,11 @@ class HistoryRanker(nn.Module):
 
         x = self.item_proj(c_emb) + self.cat(b["c_cat"]) + self.c_extra(extra)
         if "c_tab" in b:
-            x = x + self.tab(b["c_tab"])
+            t = b["c_tab"]
+            if self.tab_ple:
+                lo, hi = self.ple_edges[:, :-1], self.ple_edges[:, 1:]
+                t = ((t[..., None] - lo) / (hi - lo).clamp_min(1e-6)).clamp(0.0, 1.0).flatten(-2)
+            x = x + self.tab(t)
         if "c_ps" in b:
             x = x + self.ps(feed_relative(b["c_ps"][..., None], b["c_mask"]))
         if "c_pop" in b:
@@ -1086,6 +1096,7 @@ def build_model(cfg: dict) -> HistoryRanker:
         hist_views=tuple(cfg.get("hist_views", ())),
         prep=cfg.get("prep"),
         n_tab=len(tab_features(cfg.get("tab"))) + len(nan_cols),
+        tab_ple=cfg.get("tab_ple", 0),
         feed_rel=cfg.get("feed_rel", False),
         prod_head=cfg.get("prod_weight", 0) > 0,
         sid=cfg.get("sid"),

@@ -26,6 +26,7 @@ from avito_cup.models.nn_ranker import (
     FeedData,
     FeedDataset,
     PosTower,
+    _tab_rows,
     build_model,
     distill_loss,
     get_prep,
@@ -238,6 +239,7 @@ def rescore_model(model_dir: str, workers: int) -> None:
 @click.option("--recency-floor", type=float, default=0.1, help="Минимальная доля веса самых старых лент.")
 @click.option("--pt-scores", default=None, help="Скор предобученной модели на вход кандидатам, например pt/<run>.")
 @click.option("--pop", default=None, help="Популярность у других пользователей периода на вход, например pop/v1.")
+@click.option("--tab-ple", type=int, default=0, help="Кусочно-линейное кодирование табличных признаков: число корзин.")
 @click.option("--feed-rel", is_flag=True, help="Признаки кандидата относительно соседей по ленте (z и отставание).")
 @click.option(
     "--zone",
@@ -340,6 +342,7 @@ def main(
     prod_weight,
     prod_temp,
     prod_tail,
+    tab_ple,
     prod_decay,
     sid,
     loss_temp,
@@ -407,6 +410,7 @@ def main(
         prod_weight=prod_weight,
         prod_temp=prod_temp,
         prod_tail=prod_tail,
+        tab_ple=tab_ple,
         prod_decay=prod_decay,
         mix_val=mix_val,
         mix_val_half=mix_val_half,
@@ -440,6 +444,11 @@ def main(
         tower = PosTower(pos_tower, use_pos=pos_tower_mode == "both").to(device)
 
     model = build_model(cfg).to(device)
+    if tab_ple and train.c_tab is not None:  # границы корзин — квантили train (по 300 тыс. кандидатов)
+        rows = np.sort(np.random.default_rng(0).choice(len(train.c_tab), min(300_000, len(train.c_tab)), replace=False))
+        q = np.quantile(_tab_rows(train, rows), np.linspace(0, 1, tab_ple + 1), axis=0).T
+        model.ple_edges.copy_(torch.as_tensor(q, dtype=torch.float32))
+        logger.info(f"PLE: {q.shape[0]} признаков × {tab_ple} корзин")
     if init_from:  # продолжение: стартуем с сохранённых (EMA-)весов, расписание lr — заново
         # Совпадающие по имени и форме веса; остальные (например, вход признаков после предобучения без covis/tab)
         # остаются случайными. Для продолжения того же прогона совпадает всё.
