@@ -248,6 +248,9 @@ def rescore_model(model_dir: str, workers: int) -> None:
 @click.option("--pt-scores", default=None, help="Скор предобученной модели на вход кандидатам, например pt/<run>.")
 @click.option("--pop", default=None, help="Популярность у других пользователей периода на вход, например pop/v1.")
 @click.option(
+    "--extra", default=None, help="Таблицы признаков кандидата CACHE_DIR/<имя>/<сплит>.parquet через запятую."
+)
+@click.option(
     "--optim",
     type=click.Choice(["adamw", "muon"]),
     default="adamw",
@@ -363,6 +366,7 @@ def main(
     pt_scores,
     pos_tower,
     pop,
+    extra,
     pos_tower_mode,
     prod_weight,
     prod_temp,
@@ -390,6 +394,7 @@ def main(
             pt_scores=pt_scores,
             pop=pop,
             cv_dropout=cv_dropout,
+            extra=extra,
         )
     )
     hist_views = tuple(v for v in hist_views.split(",") if v)
@@ -489,6 +494,14 @@ def main(
         q = np.quantile(_tab_rows(train, rows), np.linspace(0, 1, tab_ple + 1), axis=0).T
         model.ple_edges.copy_(torch.as_tensor(q, dtype=torch.float32))
         logger.info(f"PLE: {q.shape[0]} признаков × {tab_ple} корзин")
+    if getattr(train, "c_ext", None) is not None:  # --extra: стандартизация по train
+        x = train.c_ext[
+            np.random.default_rng(0).choice(len(train.c_ext), min(2_000_000, len(train.c_ext)), replace=False)
+        ]
+        x = x.astype(np.float32)
+        model.ext_mu.copy_(torch.as_tensor(x.mean(0)))
+        model.ext_sd.copy_(torch.as_tensor(x.std(0) + 1e-6))
+        logger.info(f"extra: {x.shape[1]} признаков из {extra}")
     if init_from:  # продолжение: стартуем с сохранённых (EMA-)весов, расписание lr — заново
         # Совпадающие по имени и форме веса; остальные (например, вход признаков после предобучения без covis/tab)
         # остаются случайными. Для продолжения того же прогона совпадает всё.
