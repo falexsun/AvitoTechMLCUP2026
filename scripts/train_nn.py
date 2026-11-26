@@ -15,6 +15,7 @@ import numpy as np
 import polars as pl
 import torch
 from loguru import logger
+from torch import nn
 from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
 from avito_cup.data import impression_files
@@ -239,6 +240,19 @@ def rescore_model(model_dir: str, workers: int) -> None:
 @click.option("--recency-floor", type=float, default=0.1, help="Минимальная доля веса самых старых лент.")
 @click.option("--pt-scores", default=None, help="Скор предобученной модели на вход кандидатам, например pt/<run>.")
 @click.option("--pop", default=None, help="Популярность у других пользователей периода на вход, например pop/v1.")
+@click.option(
+    "--optim",
+    type=click.Choice(["adamw", "muon"]),
+    default="adamw",
+    help="muon — Muon на скрытых матрицах (Linear / attention, кроме эмбеддингов и выхода), AdamW на остальном.",
+)
+@click.option(
+    "--sched",
+    "sched_name",
+    type=click.Choice(["onecycle", "wsd"]),
+    default="onecycle",
+    help="wsd — разогрев 500 шагов, постоянный lr, на последних 20% спад до 0.03 · lr (форма sqrt).",
+)
 @click.option("--tab-ple", type=int, default=0, help="Кусочно-линейное кодирование табличных признаков: число корзин.")
 @click.option("--feed-rel", is_flag=True, help="Признаки кандидата относительно соседей по ленте (z и отставание).")
 @click.option(
@@ -342,6 +356,8 @@ def main(
     prod_weight,
     prod_temp,
     prod_tail,
+    optim,
+    sched_name,
     tab_ple,
     prod_decay,
     sid,
@@ -411,6 +427,8 @@ def main(
         prod_temp=prod_temp,
         prod_tail=prod_tail,
         tab_ple=tab_ple,
+        optim=optim,
+        sched=sched_name,
         prod_decay=prod_decay,
         mix_val=mix_val,
         mix_val_half=mix_val_half,
@@ -470,7 +488,23 @@ def main(
     ]
     if tower is not None:
         groups.append({"params": list(tower.parameters()), "weight_decay": 0.0})
-    opt = torch.optim.AdamW([g for g in groups if g["params"]], lr=lr)
+    if optim == "muon":  # Muon (Jordan 2024; как у hivaze: импульс 0.95, wd 0.02, шаг по RMS как у AdamW)
+        muon_ids = set()
+        for mod in model.modules():
+            if isinstance(mod, nn.Linear | nn.MultiheadAttention) and mod is not model.head[-1]:
+                for prm in mod.parameters(recurse=False):
+                    if prm.ndim == 2 and min(prm.shape) > 1:
+                        muon_ids.add(id(prm))
+        for g in groups:
+            g["params"] = [prm for prm in g["params"] if id(prm) not in muon_ids]
+        muon_params = [prm for prm in model.parameters() if id(prm) in muon_ids]
+        logger.info(f"Muon: {len(muon_params)} матриц, {sum(prm.numel() for prm in muon_params):,} параметров")
+        opts = [
+            torch.optim.AdamW([g for g in groups if g["params"]], lr=lr, betas=(0.9, 0.98)),
+            torch.optim.Muon(muon_params, lr=lr, weight_decay=0.02, momentum=0.95, adjust_lr_fn="match_rms_adamw"),
+        ]
+    else:
+        opts = [torch.optim.AdamW([g for g in groups if g["params"]], lr=lr)]
     train_idx = zone_feeds(train, zone, hist_len)
     val_zone = zone_feeds(val, zone, hist_len)
     if train_idx is not None:
@@ -510,7 +544,20 @@ def main(
 
         mix_iter = cycle_mix()
     total = epochs * len(dl)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=total, pct_start=0.05)
+    if sched_name == "wsd":
+        cool = int(0.8 * total)
+
+        def wsd(i):
+            if i < 500:
+                return (i + 1) / 500
+            if i < cool:
+                return 1.0
+            u = (i - cool) / max(1, total - cool)
+            return 1.0 - (1.0 - 0.03) * u**0.5
+
+        scheds = [torch.optim.lr_scheduler.LambdaLR(o, wsd) for o in opts]
+    else:
+        scheds = [torch.optim.lr_scheduler.OneCycleLR(o, max_lr=lr, total_steps=total, pct_start=0.05) for o in opts]
     eval_every = max(1, len(dl) // evals_per_epoch)
     logger.info(f"модель {n_params:,} параметров; {len(dl):,} шагов на эпоху, оценка каждые {eval_every}")
 
@@ -547,11 +594,13 @@ def main(
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     vs = model(vb)
                 loss = loss + loss_fn(vs, vb["target"], vb["c_mask"])
-            opt.zero_grad(set_to_none=True)
+            for o in opts:
+                o.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            sched.step()
+            for o, sc in zip(opts, scheds, strict=True):
+                o.step()
+                sc.step()
             if ema_model is not None:
                 ema_model.update_parameters(model)
             step += 1
