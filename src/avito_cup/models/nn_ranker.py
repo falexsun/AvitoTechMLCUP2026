@@ -638,27 +638,37 @@ def load_extra(extra: str | None, split: str, feed_id, m_off, item_id) -> np.nda
     names = extra_names(extra)
     if not names:
         return None
-    keys = pl.DataFrame({"feed_id": np.repeat(feed_id, np.diff(m_off)), "item_id": item_id})
-    parts = []
+
+    def key(f, i):  # (feed_id, item_id) -> int64; оба неотрицательные и < 2^31
+        return (np.asarray(f, np.int64) << 32) | np.asarray(i, np.int64)
+
+    q = key(np.repeat(feed_id, np.diff(m_off)), item_id)
+    tabs = []
     for name, pref in names:
-        tab = pl.scan_parquet(CACHE_DIR / name / f"{split}.parquet")
-        cols = _extra_cols(name, pref, tab.collect_schema())
-        tab = (
-            tab.select("feed_id", "item_id", *cols)
-            .with_columns(pl.col("feed_id").cast(keys["feed_id"].dtype), pl.col("item_id").cast(keys["item_id"].dtype))
-            .join(keys.lazy().select("feed_id").unique(), on="feed_id", how="semi")
-            .unique(["feed_id", "item_id"])
-            .collect()
-        )
-        out = keys.join(tab, on=["feed_id", "item_id"], how="left")
-        del tab
-        if out[cols[0]].null_count():
-            raise ValueError(f"{name}/{split}: нет значений для {out[cols[0]].null_count():,} кандидатов")
-        parts.append(
-            np.clip(np.nan_to_num(out.select(pl.col(cols).cast(pl.Float32)).to_numpy()), -6e4, 6e4).astype(np.float16)
-        )
-        del out
-    return np.concatenate(parts, 1)
+        path = CACHE_DIR / name / f"{split}.parquet"
+        tabs.append((path, _extra_cols(name, pref, pl.read_parquet_schema(path))))
+    out = np.empty((len(q), sum(len(c) for _, c in tabs)), np.float16)
+    k = 0
+    # память: на всём train таблица — сотни млн строк; номер строки таблицы для каждого кандидата — сортировкой
+    # int64-ключей (хеш-джойн polars брал ~40 ГБ), затем колонки по одной
+    for path, cols in tabs:
+        t = pl.read_parquet(path, columns=["feed_id", "item_id"])
+        tk = key(t["feed_id"].to_numpy(), t["item_id"].to_numpy())
+        del t
+        order = np.argsort(tk, kind="stable")  # при повторах ключа — первая строка
+        tk = tk[order]
+        pos = np.minimum(np.searchsorted(tk, q), len(tk) - 1)
+        miss = int((tk[pos] != q).sum())
+        if miss:
+            raise ValueError(f"{path}: нет значений для {miss:,} кандидатов")
+        idx = order[pos]
+        del tk, order, pos
+        for c in cols:
+            v = pl.read_parquet(path, columns=[c])[c].cast(pl.Float32).to_numpy()
+            out[:, k] = np.clip(np.nan_to_num(v[idx]), -6e4, 6e4)
+            k += 1
+            del v
+    return out
 
 
 POS_MAX = 300  # позиции в продовой выдаче train: 0..299
