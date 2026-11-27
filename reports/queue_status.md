@@ -20,9 +20,9 @@
 
 | Что | Скрипт | Лог | Старт | Ожидаемый конец |
 |---|---|---|---|---|
-| Ученик `nn_hybrid_e12_kd05_fc`: гибрид e12 + EMA, сид 71, дистилляция `--kd-train outputs/teachers/r20nn5_train.npy --kd-train-weight 0.5` + признаки hivaze `--extra "feedctx/v1:nd_\|hn_\|hs_\|ht_max"`, `--predict`, дообучение на val и A/B-сабмит | `run_kd3.sh` | `logs/kd/nn_hybrid_e12_kd05_fc.log`, итог в `logs/kd/progress.txt` | ждёт ≥ 100 ГБ свободной RAM две минуты подряд | ~5–6 ч после старта, если машина свободна |
+| Ученик `nn_hybrid_e12_kd05_fc`: гибрид e12 + EMA, сид 71, дистилляция `--kd-train outputs/teachers/r20nn5_train.npy --kd-train-weight 0.5` + признаки hivaze `--extra "feedctx/v1:nd_\|hn_\|hs_\|ht_max"`, `--predict`, дообучение на val и A/B-сабмит | `run_kd4.sh` (PID 1002539) | `logs/kd/nn_hybrid_e12_kd05_fc.log`, итог в `logs/kd/progress.txt` | ждёт конца очереди hivaze (`run_hv_px3.sh`, PID 879362, ~14:30) и ≥ 100 ГБ свободной RAM | ~20:00–21:00 |
 
-Пик RAM ученика с feedctx ~95 ГБ: **очередь hivaze должна стоять на паузе**, иначе её прокси (~60 ГБ) не поместится
+Пик RAM ученика с feedctx ~95 ГБ: пользователь решил дать очереди hivaze досчитать, поэтому ученик стартует после неё (`run_kd3.sh` с условием только по памяти остановлен: окно между прокси hivaze дало бы одновременную загрузку); её прокси (~60 ГБ) не поместится
 рядом. Прежний ученик без feedctx (`nn_hybrid_e12_kd05`, `run_kd2.sh`) остановлен по просьбе пользователя в 10:25
 на 1-й эпохе. Цели — 3 учителя r20 (cont6 0.44, e16 0.25, hist 0.15; val 0.3919), собраны `score_teachers.py
 --combine` (имя файла r20nn5 — от первой попытки; она упала по OOM на 4-м учителе: у hist другой `prep` → второй
