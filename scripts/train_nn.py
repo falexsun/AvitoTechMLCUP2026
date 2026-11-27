@@ -264,6 +264,13 @@ def rescore_model(model_dir: str, workers: int) -> None:
     help="wsd — разогрев 500 шагов, постоянный lr, на последних 20% спад до 0.03 · lr (форма sqrt).",
 )
 @click.option("--save-epochs", default="", help="Сохранить чекпоинт в конце этих эпох, через запятую (model_e<N>.pt).")
+@click.option(
+    "--arch",
+    type=click.Choice(["base", "hv"]),
+    default="base",
+    help="hv — сеть hivaze: энкодер истории, gated attention с косинусом в логитах, извлечение 16 событий, cross → set.",
+)
+@click.option("--retr-slots", type=int, default=16, help="arch hv: сколько ближайших событий истории извлекать.")
 @click.option("--tab-ple", type=int, default=0, help="Кусочно-линейное кодирование табличных признаков: число корзин.")
 @click.option("--feed-rel", is_flag=True, help="Признаки кандидата относительно соседей по ленте (z и отставание).")
 @click.option(
@@ -349,6 +356,8 @@ def main(
     kd_train,
     kd_train_weight,
     kd_train_temp,
+    arch,
+    retr_slots,
     init_from,
     item_ids,
     id_dropout,
@@ -447,6 +456,8 @@ def main(
         prod_temp=prod_temp,
         prod_tail=prod_tail,
         tab_ple=tab_ple,
+        arch=arch,
+        retr_slots=retr_slots,
         optim=optim,
         sched=sched_name,
         prod_decay=prod_decay,

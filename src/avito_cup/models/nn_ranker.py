@@ -856,6 +856,107 @@ class Block(nn.Module):
         return x + self.ffn(self.n3(x))
 
 
+class GatedAttention(nn.Module):
+    """Многоголовое внимание с гейтом на выходе (как у hivaze, MIT): выход головы × sigmoid(W · query).
+
+    sim_bias — к логитам каждой головы добавляется s_h · bias (косинус кандидата с ключом), s_h обучаемые и стартуют
+    linspace(0, 8): первая голова — обычное внимание, последняя — почти поиск ближайшего по эмбеддингу.
+    """
+
+    def __init__(self, dim: int, heads: int, dropout: float, sim_bias: bool = False):
+        super().__init__()
+        self.heads, self.dropout = heads, dropout
+        self.q, self.k, self.v, self.o = (nn.Linear(dim, dim) for _ in range(4))
+        self.gate = nn.Linear(dim, dim)
+        if sim_bias:
+            self.sim_scale = nn.Parameter(torch.linspace(0.0, 8.0, heads))
+
+    def forward(self, x, ctx, ctx_pad, bias=None):
+        b, n, d = x.shape
+        k_len, h = ctx.shape[1], self.heads
+        q = self.q(x).view(b, n, h, d // h).transpose(1, 2)
+        k = self.k(ctx).view(b, k_len, h, d // h).transpose(1, 2)
+        v = self.v(ctx).view(b, k_len, h, d // h).transpose(1, 2)
+        if bias is not None and hasattr(self, "sim_scale"):
+            mask = bias[:, None].float() * self.sim_scale[None, :, None, None]
+            mask = mask.masked_fill(ctx_pad[:, None, None, :], float("-inf")).to(q.dtype)
+        else:
+            mask = ~ctx_pad[:, None, None, :]
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=self.dropout if self.training else 0.0)
+        out = out * torch.sigmoid(self.gate(x)).view(b, n, h, d // h).transpose(1, 2)
+        return self.o(out.transpose(1, 2).reshape(b, n, d))
+
+
+class HVBlock(nn.Module):
+    """Pre-norm блок: внимание (self, если ctx не дан, иначе cross) + FFN, оба с residual."""
+
+    def __init__(self, dim: int, heads: int, dropout: float, sim_bias: bool = False):
+        super().__init__()
+        self.nq, self.nc, self.nf = nn.LayerNorm(dim), nn.LayerNorm(dim), nn.LayerNorm(dim)
+        self.attn = GatedAttention(dim, heads, dropout, sim_bias)
+        self.ffn = nn.Sequential(nn.Linear(dim, dim * 2), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim * 2, dim))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x, pad, ctx=None, bias=None):
+        q = self.nq(x)
+        kv = q if ctx is None else self.nc(ctx)
+        x = x + self.drop(self.attn(q, kv, pad, bias))
+        return x + self.drop(self.ffn(self.nf(x)))
+
+
+class HistoryRetrieval(nn.Module):
+    """16 ближайших по косинусу событий истории для каждого кандидата (как у hivaze, в стиле TabR; MIT).
+
+    Ключи — общая проекция 128 → 64; вес соседа — softmax(−‖k_c − k_h‖² + a · cos + bias[тип]) с «пустым» слотом
+    без значения (кандидат без похожих событий ничего не берёт); значение — LN(E_тип + E_источник + E_давность
+    + MLP(k_c − k_h)), давность — floor(log2(1 + позиция)), 0 — самое свежее. Выходной слой нулевой: на старте блок
+    ничего не меняет.
+    """
+
+    KEY = 64
+    N_REC = 9
+
+    def __init__(self, dim: int, slots: int, dropout: float):
+        super().__init__()
+        self.slots = slots
+        self.key = nn.Linear(EMB_DIM, self.KEY, bias=False)
+        self.sim_scale = nn.Parameter(torch.tensor(4.0))
+        self.type_bias = nn.Embedding(N_TYPES, 1)
+        nn.init.zeros_(self.type_bias.weight)
+        self.sink = nn.Parameter(torch.zeros(1))
+        self.e_type, self.e_src, self.e_rec = (
+            nn.Embedding(N_TYPES, dim),
+            nn.Embedding(N_SOURCES, dim),
+            nn.Embedding(self.N_REC, dim),
+        )
+        self.diff_in, self.diff_out = nn.Linear(self.KEY, 128), nn.Linear(128, dim, bias=False)
+        self.drop = nn.Dropout(dropout)
+        self.v_norm = nn.LayerNorm(dim)
+        self.out = nn.Linear(dim, dim)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, c_emb, h_emb, h_has, h_type, h_src, cos, c_none):
+        b, m, _ = c_emb.shape
+        k_len = h_emb.shape[1]
+        n = min(self.slots, k_len)
+        top, slot = cos.float().masked_fill(~h_has[:, None, :], -2.0).topk(n, -1)
+        valid = (top > -1.5) & ~c_none[..., None]
+        ck, hk = self.key(c_emb), self.key(h_emb)
+        flat = (slot + (torch.arange(b, device=c_emb.device) * k_len)[:, None, None]).reshape(-1)
+        diff = ck[:, :, None, :] - hk.reshape(b * k_len, -1)[flat].view(b, m, n, -1)
+        n_type = h_type.reshape(-1)[flat].view(b, m, n)
+        n_src = h_src.reshape(-1)[flat].view(b, m, n)
+        rec = torch.floor(torch.log2(1.0 + slot.float())).long().clamp_max(self.N_REC - 1)
+        with torch.autocast(device_type=c_emb.device.type, enabled=False):
+            logit = -(diff.float() ** 2).sum(-1) + self.sim_scale * top + self.type_bias(n_type).squeeze(-1)
+            logit = torch.cat([self.sink.expand(b, m, 1), logit.masked_fill(~valid, float("-inf"))], -1)
+            w = torch.softmax(logit, -1)[..., 1:]
+        val = self.e_type(n_type) + self.e_src(n_src) + self.e_rec(rec)
+        val = self.v_norm(val + self.diff_out(self.drop(F.relu(self.diff_in(diff)))))
+        return self.out((w[..., None].to(val.dtype) * val).sum(2))
+
+
 class HistoryRanker(nn.Module):
     def __init__(
         self,
@@ -876,8 +977,15 @@ class HistoryRanker(nn.Module):
         feed_rel: bool = False,
         prod_head: bool = False,
         sid: str | None = None,
+        arch: str = "base",
+        retr_slots: int = 16,
     ):
         super().__init__()
+        if arch not in ("base", "hv"):
+            raise ValueError(f"неизвестная архитектура: {arch}")
+        if arch == "hv" and (cat_tokens or hist_views):
+            raise ValueError("arch hv не поддерживает cat_tokens и hist_views")
+        self.arch = arch
         if (
             sid
         ):  # семантические ID: коды (c1, c2) по эмбеддингу объявления, обучаемые строки — общие у похожих объявлений
@@ -940,7 +1048,23 @@ class HistoryRanker(nn.Module):
             self.h_extra = nn.Linear(H_EXTRA, dim)
         self.user_proj = nn.Linear(EMB_DIM, dim)
         self.h_norm = nn.LayerNorm(dim)
-        self.blocks = nn.ModuleList(Block(dim, heads, dropout, len(self.hist_views)) for _ in range(layers))
+        if arch == "hv":  # сеть hivaze: энкодер истории, извлечение 16 событий, layers × (cross с косинусом → set)
+            self.eu = nn.Linear(EMB_DIM, dim)  # e ⊙ e_user
+            self.c_norm = nn.LayerNorm(dim)
+            self.retr = HistoryRetrieval(dim, retr_slots, dropout)
+            self.h_enc = HVBlock(dim, heads, dropout)
+            self.cross = nn.ModuleList(HVBlock(dim, heads, dropout, sim_bias=True) for _ in range(layers))
+            self.sets = nn.ModuleList(HVBlock(dim, heads, dropout) for _ in range(layers))
+            # линейный «скип» из числовых входов прямо в скор; нулевой на старте
+            n_wide = (
+                len(F_COLS) + 1 + 4 + (len(COVIS_NN) if covis else 0) + (n_tab * max(self.tab_ple, 1) if tab else 0)
+            )
+            n_wide += n_ext
+            self.wide = nn.Linear(n_wide, 1)
+            nn.init.zeros_(self.wide.weight)
+            nn.init.zeros_(self.wide.bias)
+        else:
+            self.blocks = nn.ModuleList(Block(dim, heads, dropout, len(self.hist_views)) for _ in range(layers))
         self.head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
         if prod_head:  # «мнение прода»: та же лента, цель — ранжирование продовой выдачи (pos в train)
             self.prod_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
@@ -971,12 +1095,14 @@ class HistoryRanker(nn.Module):
         extra = torch.cat(parts, -1)
 
         x = self.item_proj(c_emb) + self.cat(b["c_cat"]) + self.c_extra(extra)
+        wide_parts = [extra]
         if "c_tab" in b:
             t = b["c_tab"]
             if self.tab_ple:
                 lo, hi = self.ple_edges[:, :-1], self.ple_edges[:, 1:]
                 t = ((t[..., None] - lo) / (hi - lo).clamp_min(1e-6)).clamp(0.0, 1.0).flatten(-2)
             x = x + self.tab(t)
+            wide_parts.append(t)
         if "c_ps" in b:
             x = x + self.ps(feed_relative(b["c_ps"][..., None], b["c_mask"]))
         if "c_pop" in b:
@@ -985,6 +1111,7 @@ class HistoryRanker(nn.Module):
         if "c_ext" in b:
             z = ((b["c_ext"] - self.ext_mu) / self.ext_sd).clamp(-EXTRA_CLIP, EXTRA_CLIP)
             x = x + self.ext(torch.cat([z, feed_relative(z, b["c_mask"])], -1))
+            wide_parts.append(z)
         if self.feed_rel:
             base = [c_f, torch.stack([s_user, s_max, s_mean, s_r20], -1)]
             base += ([c_cv] if c_cv is not None else []) + ([b["c_tab"]] if "c_tab" in b else [])
@@ -1001,6 +1128,8 @@ class HistoryRanker(nn.Module):
             x = x + self.ids(b["c_hid"])
             hist = hist + self.ids(b["h_hid"])
         user = self.user_proj(b["user"])[:, None, :]
+        if self.arch == "hv":
+            return self._forward_hv(b, x, hist, user, extra, wide_parts, s_user)
         keys, pads = [user, hist], [torch.zeros_like(h_mask[:, :1]), ~h_mask]  # токен пользователя всегда доступен
         if "t_cat" in b:
             keys.append(self.cat(b["t_cat"]) + self.t_proj(b["t_feat"]) + self.t_type)
@@ -1014,6 +1143,28 @@ class HistoryRanker(nn.Module):
         # голова — в float32: в bf16 у скоров ~3 значащих цифры, и четверть кандидатов ленты получала ничьи
         with torch.autocast(device_type=x.device.type, enabled=False):
             out = self.head(x.float()).squeeze(-1)
+            if hasattr(self, "prod_head"):
+                self.last_prod = self.prod_head(x.float()).squeeze(-1).masked_fill(c_pad, -1e4)
+        return out.masked_fill(c_pad, -1e4)
+
+    def _forward_hv(self, b, x, hist, user, extra, wide_parts, s_user):
+        """Сеть hivaze поверх наших входов: токены кандидатов x и событий hist уже собраны в forward."""
+        c_emb, h_emb, h_mask, c_pad = b["c_emb"], b["h_emb"], b["h_mask"], ~b["c_mask"]
+        x = self.c_norm(x + self.eu(c_emb * b["user"][:, None, :]))
+        ctx = self.h_norm(torch.cat([user, hist], 1))
+        h_pad = torch.cat([torch.zeros_like(h_mask[:, :1]), ~h_mask], 1)  # токен пользователя всегда доступен
+        ctx = self.h_enc(ctx, h_pad)
+        h_has = h_mask & (h_emb.abs().sum(-1) > 0)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            cos = torch.einsum("bmd,bhd->bmh", c_emb.float(), h_emb.float()) * h_has[:, None, :]
+        x = x + self.retr(c_emb, h_emb, h_has, b["h_type"], b["h_src"], cos, b["c_miss"] > 0)
+        bias = torch.cat([s_user[..., None].float(), cos], -1)
+        for cross, among in zip(self.cross, self.sets, strict=True):
+            x = cross(x, h_pad, ctx, bias)
+            x = among(x, c_pad)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            w = torch.cat(wide_parts, -1).float()
+            out = self.head(x.float()).squeeze(-1) + self.wide(torch.sign(w) * torch.log1p(w.abs())).squeeze(-1)
             if hasattr(self, "prod_head"):
                 self.last_prod = self.prod_head(x.float()).squeeze(-1).masked_fill(c_pad, -1e4)
         return out.masked_fill(c_pad, -1e4)
@@ -1184,4 +1335,6 @@ def build_model(cfg: dict) -> HistoryRanker:
         feed_rel=cfg.get("feed_rel", False),
         prod_head=cfg.get("prod_weight", 0) > 0,
         sid=cfg.get("sid"),
+        arch=cfg.get("arch", "base"),
+        retr_slots=cfg.get("retr_slots", 16),
     )
