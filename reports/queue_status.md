@@ -25,6 +25,10 @@
 Пары: `nn_hybrid_e12_hv` (0.39243) и ученик `nn_hybrid_e12_kd05_cf` (0.39302). Критерий — выше обеих на парном
 сравнении (`scripts/compare_val.py`).
 
+Следом — `run_hv3.sh` (шаг 4, ждёт конца `run_hv2.sh`, PID 1230222): `nn_hybrid_e12_hv_kd05_cf_aux` — рецепт шага 3 +
+`--aux-pos 0.5 --domain --shuf-pool 0.02` (p лент — `data/processed/exploration/train.parquet`). Пара — шаг 3. Старт
+~06:00, конец ~12:00–13:00 (28.11).
+
 Закончено 27.11: ученик `nn_hybrid_e12_kd05_cf` (`run_kd5.sh`) — val 0.39302, Public смеси 0.38506; сеть hv
 `nn_hybrid_e12_hv` (`run_hv1.sh`) — val 0.39243, +0.00282 ± 0.00110 к паре. Сабмит `ab_r20mix_kd05cf_hv_w60` готов.
 
