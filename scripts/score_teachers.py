@@ -70,7 +70,12 @@ def val_ensemble(dirs: list[Path], w: np.ndarray) -> None:
 @click.option("--train-files", type=int, default=512)
 @click.option("--workers", type=int, default=8)
 @click.option("--val-only", is_flag=True)
-def main(name: str, teachers: str, weights: str | None, train_files: int, workers: int, val_only: bool):
+@click.option(
+    "--combine",
+    is_flag=True,
+    help="Не считать: собрать среднее из уже посчитанных outputs/teachers/<name>/<папка>.npy (порядок лент — из parquet).",
+)
+def main(name: str, teachers: str, weights: str | None, train_files: int, workers: int, val_only: bool, combine: bool):
     dirs = [Path(t) if Path(t).exists() else MODELS_DIR / t for t in teachers.split(",")]
     w = np.array([float(x) for x in weights.split(",")]) if weights else np.ones(len(dirs))
     w = w / w.sum()
@@ -81,6 +86,21 @@ def main(name: str, teachers: str, weights: str | None, train_files: int, worker
     out = MODELS_DIR.parent / "teachers"
     (out / name).mkdir(parents=True, exist_ok=True)
     files = pick(impression_files("train"), train_files)
+    if combine:  # порядок лент и кандидатов FeedData = порядок строк parquet (без сортировки)
+        df = pl.read_parquet(files, columns=["feed_id", "item_id"])
+        feeds, n = df["feed_id"].to_numpy(), int(df["item_id"].list.len().sum())
+        acc = np.zeros(n, dtype=np.float64)
+        for d, wi in zip(dirs, w, strict=True):
+            s = np.load(out / name / f"{d.name}.npy")
+            if len(s) != n:
+                raise ValueError(f"{d.name}: {len(s):,} скоров, а кандидатов {n:,}")
+            acc += wi * s.astype(np.float64)
+        np.save(out / f"{name}_train.npy", acc.astype(np.float32))
+        np.save(out / f"{name}_train_feeds.npy", feeds)
+        logger.info(
+            f"собрано {len(dirs)} учителей: {n:,} кандидатов, {len(feeds):,} лент -> {out / f'{name}_train.npy'}"
+        )
+        return
     data, data_key, acc = None, None, None
     for d, wi in zip(dirs, w, strict=True):
         ckpt = torch.load(d / "model.pt", weights_only=True, map_location=device)
