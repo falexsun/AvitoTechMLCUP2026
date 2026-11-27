@@ -42,18 +42,17 @@ def corr(t: pl.DataFrame, a: str, b: str) -> float:
     return float(np.corrcoef(t[a].to_numpy(), t[b].to_numpy())[0, 1])
 
 
-@click.command()
-@click.option("--x", "x_dir", default="outputs/models/20261124-0805_fa_nn_final4_d192_trval32")
-@click.option("--x-file", default="test_scores.parquet")
-@click.option("--a", type=float, default=0.2)
-@click.option("--ft-share", type=float, default=0.5, help="Доля дообученной ветки в r20.")
-@click.option("--name", default="ab_r20mix_d192_w20")
-def main(x_dir: str, x_file: str, a: float, ft_share: float, name: str):
-    cfg = next(
+def r20_cfg() -> dict:
+    return next(
         json.loads(s)["config"]
         for s in Path("reports/experiments.jsonl").read_text().splitlines()
         if json.loads(s)["name"] == BASE
     )
+
+
+def r20mix(ft_share: float = 0.5) -> pl.DataFrame:
+    """test: feed_id, item_id, r20_ft, r20_tr, ref и r20mix = z(ft_share · z(r20_ft) + (1 − ft_share) · z(r20_tr))."""
+    cfg = r20_cfg()
     ref = zcol(f"outputs/submissions/{BASE}.parquet", "ref")
     t = ref.select("feed_id", "item_id")
     for branch in ("ft", "tr"):
@@ -69,12 +68,22 @@ def main(x_dir: str, x_file: str, a: float, ft_share: float, name: str):
             acc = col.to_numpy() * w if acc is None else acc + col.to_numpy() * w
         t = t.with_columns(pl.Series(f"r20_{branch}", acc)).with_columns(zin(f"r20_{branch}"))
     t = t.join(ref, on=["feed_id", "item_id"], how="left")
+    return t.with_columns(
+        (ft_share * pl.col("r20_ft") + (1 - ft_share) * pl.col("r20_tr")).alias("r20mix")
+    ).with_columns(zin("r20mix"))
+
+
+@click.command()
+@click.option("--x", "x_dir", default="outputs/models/20261124-0805_fa_nn_final4_d192_trval32")
+@click.option("--x-file", default="test_scores.parquet")
+@click.option("--a", type=float, default=0.2)
+@click.option("--ft-share", type=float, default=0.5, help="Доля дообученной ветки в r20.")
+@click.option("--name", default="ab_r20mix_d192_w20")
+def main(x_dir: str, x_file: str, a: float, ft_share: float, name: str):
+    t = r20mix(ft_share)
     logger.info(
         f"корр.: пересобранный r20_ft с blend_r20_full_ft {corr(t, 'r20_ft', 'ref'):.5f}, "
         f"ветки ft и train-only {corr(t, 'r20_ft', 'r20_tr'):.4f}"
-    )
-    t = t.with_columns((ft_share * pl.col("r20_ft") + (1 - ft_share) * pl.col("r20_tr")).alias("r20mix")).with_columns(
-        zin("r20mix")
     )
     t = t.join(zcol(Path(x_dir) / x_file, "x"), on=["feed_id", "item_id"], how="left")
     if t["x"].null_count():
