@@ -29,6 +29,11 @@
 `--aux-pos 0.5 --domain --shuf-pool 0.02` (p лент — `data/processed/exploration/train.parquet`). Пара — шаг 3. Старт
 ~06:00, конец ~12:00–13:00 (28.11).
 
+Рядом с шагом 4 — `run_ftk3.sh`: через 25 мин после конца шага 3 (если свободно ≥ 25 ГБ RAM) дообучение модели шага 3
+по-hivaze (`finetune_val.py --folds 5 --seeds 3 --epochs 4 --lr 5e-5 --ema 0.99 --suffix ftk`, ~30–40 мин GPU); итог —
+строка «done ftk» в `logs/hv/progress.txt` (Δ OOF на val ± SE). Подготовлена, не запущена: `run_series.sh` (серия
+сетей одного рецепта на нескольких сидах).
+
 Закончено 27.11: ученик `nn_hybrid_e12_kd05_cf` (`run_kd5.sh`) — val 0.39302, Public смеси 0.38506; сеть hv
 `nn_hybrid_e12_hv` (`run_hv1.sh`) — val 0.39243, +0.00282 ± 0.00110 к паре. Сабмит `ab_r20mix_kd05cf_hv_w60` готов.
 
