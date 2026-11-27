@@ -28,6 +28,7 @@ from avito_cup.models.nn_ranker import (
     FeedDataset,
     PosTower,
     _tab_rows,
+    aux_pos_loss,
     build_model,
     distill_loss,
     get_prep,
@@ -35,7 +36,7 @@ from avito_cup.models.nn_ranker import (
     prod_loss,
     same_cat_mask,
 )
-from avito_cup.paths import MODELS_DIR, SUBMISSIONS_DIR
+from avito_cup.paths import CACHE_DIR, MODELS_DIR, SUBMISSIONS_DIR
 from avito_cup.submission import save_submission
 from avito_cup.utils import log_experiment, run_name, seed_everything
 
@@ -271,6 +272,18 @@ def rescore_model(model_dir: str, workers: int) -> None:
     help="hv — сеть hivaze: энкодер истории, gated attention с косинусом в логитах, извлечение 16 событий, cross → set.",
 )
 @click.option("--retr-slots", type=int, default=16, help="arch hv: сколько ближайших событий истории извлекать.")
+@click.option("--domain", is_flag=True, help="arch hv: домен-эмбеддинг (прод / случайный порядок) по p ленты.")
+@click.option(
+    "--aux-pos",
+    type=float,
+    default=0.0,
+    help="Вес вспомогательного лосса к порядку показа (hivaze: 0.5), вес ленты 1 − p; в спаде lr падает до 0.2 ×.",
+)
+@click.option("--aux-temp", type=float, default=10.0)
+@click.option(
+    "--shuf-pool", type=float, default=0.0, help="Доля шагов на последних 20% из пула перемешанных лент (hivaze: 0.02)."
+)
+@click.option("--explore", default=None, help="p лент train; по умолчанию CACHE_DIR/exploration/train.parquet.")
 @click.option("--tab-ple", type=int, default=0, help="Кусочно-линейное кодирование табличных признаков: число корзин.")
 @click.option("--feed-rel", is_flag=True, help="Признаки кандидата относительно соседей по ленте (z и отставание).")
 @click.option(
@@ -358,6 +371,11 @@ def main(
     kd_train_temp,
     arch,
     retr_slots,
+    domain,
+    aux_pos,
+    aux_temp,
+    shuf_pool,
+    explore,
     init_from,
     item_ids,
     id_dropout,
@@ -458,6 +476,10 @@ def main(
         tab_ple=tab_ple,
         arch=arch,
         retr_slots=retr_slots,
+        domain=domain,
+        aux_pos=aux_pos,
+        aux_temp=aux_temp,
+        shuf_pool=shuf_pool,
         optim=optim,
         sched=sched_name,
         prod_decay=prod_decay,
@@ -494,8 +516,11 @@ def main(
     elif feed_weights == "recency":
         train.w = recency_weights(train, train_list, recency_tau, recency_floor)
     tower = None
-    if pos_tower is not None or prod_weight > 0:  # только train: у val/test позиций нет (случайный порядок)
+    if pos_tower is not None or prod_weight > 0 or aux_pos > 0:  # только train: у val/test позиций нет
         train.load_positions(train_list)
+    if domain or aux_pos > 0 or shuf_pool > 0:
+        train.load_exploration(explore or CACHE_DIR / "exploration" / "train.parquet")
+        logger.info(f"p лент train: средняя {train.p_rand.mean():.3f}, p > 0.5 у {(train.p_rand > 0.5).mean():.1%}")
     if pos_tower is not None:
         tower = PosTower(pos_tower, use_pos=pos_tower_mode == "both").to(device)
 
@@ -590,6 +615,18 @@ def main(
 
         mix_iter = cycle_mix()
     total = epochs * len(dl)
+    cool = int(0.8 * total)  # последние 20% шагов: спад веса aux-лосса и батчи из пула перемешанных лент
+    pool_iter, pool_rng = None, np.random.default_rng(seed + 1)
+    if shuf_pool > 0:
+        pool_idx = np.flatnonzero((train.p_rand > 0.5) & (np.diff(train.m_off) >= 50))
+        pool_loader = loader(train, batch, 2, shuffle=True, idx=pool_idx)
+        logger.info(f"пул перемешанных лент: {len(pool_idx):,} лент, доля шагов {shuf_pool} после шага {cool:,}")
+
+        def cycle_pool():
+            while True:
+                yield from pool_loader
+
+        pool_iter = cycle_pool()
     if sched_name == "wsd":
         cool = int(0.8 * total)
 
@@ -611,6 +648,8 @@ def main(
     for epoch in range(epochs):
         t, run_loss = time.time(), 0.0
         for i, b in enumerate(dl, 1):
+            if pool_iter is not None and step >= cool and pool_rng.random() < shuf_pool:
+                b = next(pool_iter)
             b.pop("rows")
             b = to_device(b, device)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
@@ -629,6 +668,9 @@ def main(
                 loss = loss + prod_w * prod_loss(
                     model.last_prod, b["c_pos"], b["c_mask"], prod_temp, prod_tail, b["target"]
                 )
+            if aux_pos > 0:  # hivaze: 0.5 до спада lr, затем линейно до 0.1 к концу
+                aw = aux_pos * (1.0 if step < cool else 1.0 - 0.8 * (step - cool) / max(1, total - cool))
+                loss = loss + aw * aux_pos_loss(model.last_prod, b["c_pos"], b["c_mask"], 1 - b["p_rand"], aux_temp)
             if kd_iter is not None and i % kd_every == 0:
                 kb = next(kd_iter)
                 kb.pop("rows")

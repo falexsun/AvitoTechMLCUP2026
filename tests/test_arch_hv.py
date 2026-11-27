@@ -92,3 +92,29 @@ def test_backward_reaches_new_blocks():
     ):
         g = dict(net.named_parameters())[name].grad
         assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0, name
+
+
+def test_domain_uses_p_and_defaults_to_random_row():
+    b = make_batch()
+    net = model(domain=True)
+    with torch.no_grad():
+        net.domain.weight[0] = 5.0  # строка «порядок прода»
+    s_val = net(b)  # без p — строка случайного порядка, как на val / test
+    s_rand = net({**b, "p_rand": torch.ones(3)})
+    s_prod = net({**b, "p_rand": torch.zeros(3)})
+    assert torch.allclose(s_val, s_rand, atol=1e-5)
+    assert not torch.allclose(s_val[b["c_mask"]], s_prod[b["c_mask"]], atol=1e-3)
+
+
+def test_aux_pos_loss_ignores_random_feeds():
+    from avito_cup.models.nn_ranker import aux_pos_loss
+
+    torch.manual_seed(0)
+    scores, mask = torch.randn(2, 5), torch.ones(2, 5, dtype=torch.bool)
+    pos = torch.tensor([[0, 1, 2, 3, 4], [4, 3, 2, 1, 0]])
+    only_first = aux_pos_loss(scores, pos, mask, torch.tensor([1.0, 0.0]))
+    first = aux_pos_loss(scores[:1], pos[:1], mask[:1], torch.tensor([1.0]))
+    assert torch.allclose(only_first, first)
+    good = aux_pos_loss(-pos.float(), pos, mask, torch.ones(2))  # скор по порядку показа — лосс меньше
+    bad = aux_pos_loss(pos.float(), pos, mask, torch.ones(2))
+    assert good < bad

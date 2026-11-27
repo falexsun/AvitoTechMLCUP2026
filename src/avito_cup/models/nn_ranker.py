@@ -402,6 +402,7 @@ class FeedData:
         for k in HIST_ARRAYS:
             setattr(self, k, h.get(k))
         self.w = None  # веса лент для лосса (train_nn --feed-weights)
+        self.p_rand = None  # вероятность, что лента train показана в случайном порядке (scripts/exploration_p.py)
         self.c_ps = self._load_pt_scores(prep["pt_scores"], split) if prep["pt_scores"] else None
         self.c_pop = self._load_pop(prep["pop"], split) if prep["pop"] else None
         self.c_ext = load_extra(prep.get("extra"), split, self.feed_id, self.m_off, self.item_id)
@@ -485,6 +486,17 @@ class FeedData:
         if off != len(out):
             raise ValueError(f"кэш {version}/{split}: {off:,} строк вместо {len(out):,}")
         return out
+
+    def load_exploration(self, path) -> None:
+        """p_random по лентам (feed_id, p_random). Как у hivaze: лентам короче 50 кандидатов p = 0 (детектор там
+        ненадёжен); лентам без оценки (прокси видел их позиции) — средняя p лент того же размера (M ≥ 50)."""
+        e = pl.read_parquet(path, columns=["feed_id", "p_random"]).with_columns(pl.col("feed_id").cast(pl.Int64))
+        keys = pl.DataFrame({"feed_id": self.feed_id.astype(np.int64)})
+        p = keys.join(e, on="feed_id", how="left")["p_random"].fill_nan(None).to_numpy().astype(np.float64)
+        long = np.diff(self.m_off) >= 50
+        p[long & np.isnan(p)] = np.nanmean(p[long])
+        p[~long] = 0.0
+        self.p_rand = p.astype(np.float32)
 
     def set_soft_targets(self, path) -> None:
         """Скоры учителя (feed_id, item_id, score) -> мягкие цели для кандидатов этого сплита."""
@@ -812,6 +824,8 @@ class Collate:
         }
         u = batch["user"]
         batch["user"] = u / u.norm(dim=1, keepdim=True).clamp_min(1e-6)
+        if d.p_rand is not None:
+            batch["p_rand"] = torch.from_numpy(d.p_rand[ids])
         if d.soft is not None:
             batch["soft"] = pad((b, mm), d.soft[c_rows], c_b, c_p, np.float32)
         if d.target is not None:
@@ -979,12 +993,15 @@ class HistoryRanker(nn.Module):
         sid: str | None = None,
         arch: str = "base",
         retr_slots: int = 16,
+        domain: bool = False,
     ):
         super().__init__()
         if arch not in ("base", "hv"):
             raise ValueError(f"неизвестная архитектура: {arch}")
         if arch == "hv" and (cat_tokens or hist_views):
             raise ValueError("arch hv не поддерживает cat_tokens и hist_views")
+        if domain and arch != "hv":
+            raise ValueError("домен-эмбеддинг — только для arch hv")
         self.arch = arch
         if (
             sid
@@ -1050,6 +1067,9 @@ class HistoryRanker(nn.Module):
         self.h_norm = nn.LayerNorm(dim)
         if arch == "hv":  # сеть hivaze: энкодер истории, извлечение 16 событий, layers × (cross с косинусом → set)
             self.eu = nn.Linear(EMB_DIM, dim)  # e ⊙ e_user
+            if domain:  # строки: 0 — порядок прода, 1 — случайный порядок (val / test); лента train — смесь (1 − p, p)
+                self.domain = nn.Embedding(2, dim)
+                nn.init.normal_(self.domain.weight, std=0.02)
             self.c_norm = nn.LayerNorm(dim)
             self.retr = HistoryRetrieval(dim, retr_slots, dropout)
             self.h_enc = HVBlock(dim, heads, dropout)
@@ -1151,6 +1171,14 @@ class HistoryRanker(nn.Module):
         """Сеть hivaze поверх наших входов: токены кандидатов x и событий hist уже собраны в forward."""
         c_emb, h_emb, h_mask, c_pad = b["c_emb"], b["h_emb"], b["h_mask"], ~b["c_mask"]
         x = self.c_norm(x + self.eu(c_emb * b["user"][:, None, :]))
+        dom = 0.0
+        if hasattr(self, "domain"):
+            if "p_rand" in b:
+                p = b["p_rand"].float()[:, None]
+                dom = (torch.cat([1 - p, p], 1) @ self.domain.weight)[:, None, :]
+            else:
+                dom = self.domain.weight[1][None, None, :]
+            x = x + dom
         ctx = self.h_norm(torch.cat([user, hist], 1))
         h_pad = torch.cat([torch.zeros_like(h_mask[:, :1]), ~h_mask], 1)  # токен пользователя всегда доступен
         ctx = self.h_enc(ctx, h_pad)
@@ -1162,6 +1190,7 @@ class HistoryRanker(nn.Module):
         for cross, among in zip(self.cross, self.sets, strict=True):
             x = cross(x, h_pad, ctx, bias)
             x = among(x, c_pad)
+        x = x + dom
         with torch.autocast(device_type=x.device.type, enabled=False):
             w = torch.cat(wide_parts, -1).float()
             out = self.head(x.float()).squeeze(-1) + self.wide(torch.sign(w) * torch.log1p(w.abs())).squeeze(-1)
@@ -1235,6 +1264,19 @@ def prod_loss(
     target = torch.softmax((-rel).masked_fill(~mask, -1e4), 1)
     logp = torch.log_softmax(scores.float().masked_fill(~mask, -1e4), 1)
     return -(target * logp).sum(1).mean()
+
+
+def aux_pos_loss(
+    scores: torch.Tensor, pos: torch.Tensor, mask: torch.Tensor, w: torch.Tensor, temp: float = 10.0
+) -> torch.Tensor:
+    """Вспомогательный лосс к порядку показа (hivaze): CE к softmax(−pos / temp) по ленте, вес ленты w = 1 − p.
+
+    Перемешанные ленты (p ≈ 1) выпадают — их позиции ничего не значат. Голова после обучения не нужна."""
+    p = pos.float().masked_fill(~mask, 1e4)
+    target = torch.softmax((-(p - p.min(1, keepdim=True).values) / temp).masked_fill(~mask, -1e4), 1)
+    logp = torch.log_softmax(scores.float().masked_fill(~mask, -1e4), 1)
+    ce = -(target * logp).sum(1)
+    return (w * ce).sum() / w.sum().clamp_min(1e-6)
 
 
 def listwise_loss(
@@ -1333,8 +1375,9 @@ def build_model(cfg: dict) -> HistoryRanker:
         n_tab=len(tab_features(cfg.get("tab"))) + len(nan_cols),
         tab_ple=cfg.get("tab_ple", 0),
         feed_rel=cfg.get("feed_rel", False),
-        prod_head=cfg.get("prod_weight", 0) > 0,
+        prod_head=cfg.get("prod_weight", 0) > 0 or cfg.get("aux_pos", 0) > 0,
         sid=cfg.get("sid"),
         arch=cfg.get("arch", "base"),
         retr_slots=cfg.get("retr_slots", 16),
+        domain=cfg.get("domain", False),
     )
