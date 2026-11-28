@@ -5,6 +5,9 @@ val — по val_scores.parquet (ветки только train, val не вид�
 (Δ «все» − «все без неё» ± SE по лентам) и смесь с r20 при нескольких долях (справочно: веса r20 подобраны на val).
 test — у каждой модели x_i = z(0.5 · z(test_scores_ft) + 0.5 · z(test_scores)) (нет ft — только train), X = z(Σ w_i x_i),
 итог = (1 − a) · z(r20mix) + a · X; --a 1 — без r20. Вес модели — суффикс «:w» (по умолчанию 1, нормируются).
+--ft-branch ftk — на test вместо test_scores_ft брать test_scores_ftk (дообучение по фолдам, `finetune_val.py --folds`;
+у модели без него — ft). --val-ft — на val смешать ветку train с OOF-скорами ветки ftk (val_scores_ftk) в той же доле
+--model-ft-share, что и на test: честная оценка ансамбля с дообученными ветками (у модели без OOF — только train).
 uv run python scripts/ensemble.py --a 0.6 --name ens_hv2 outputs/models/<папка1> outputs/models/<папка2>:0.5
 """
 
@@ -44,9 +47,19 @@ def parse(spec: str) -> tuple[Path, float]:
 @click.option("--a", type=float, default=0.6, help="Доля ансамбля против r20mix; 1 — без r20.")
 @click.option("--ft-share", type=float, default=0.5, help="Доля дообученной на val ветки у r20.")
 @click.option("--model-ft-share", type=float, default=0.5, help="Доля дообученной на val ветки у моделей ансамбля.")
+@click.option("--ft-branch", type=click.Choice(["ft", "ftk"]), default="ft", help="Дообученная ветка моделей на test.")
+@click.option("--val-ft", is_flag=True, help="На val смешать ветку train с OOF ветки ftk (val_scores_ftk).")
 @click.option("--name", default=None, help="Имя сабмита; без него — только val.")
 @click.argument("models", nargs=-1, required=True)
-def main(a: float, ft_share: float, model_ft_share: float, name: str | None, models: tuple[str, ...]):
+def main(
+    a: float,
+    ft_share: float,
+    model_ft_share: float,
+    ft_branch: str,
+    val_ft: bool,
+    name: str | None,
+    models: tuple[str, ...],
+):
     specs = [parse(m) for m in models]
     dirs, w = [d for d, _ in specs], np.array([wi for _, wi in specs])
     w = w / w.sum()
@@ -55,15 +68,26 @@ def main(a: float, ft_share: float, model_ft_share: float, name: str | None, mod
     )
     fid, tgt = val["feed_id"].to_numpy(), val["target"].to_numpy()
     base = val.select(pl.col("feed_id").cast(pl.Int32), pl.col("item_id").cast(pl.Int32))
+
+    def val_z(path: Path) -> np.ndarray:
+        col = base.join(zcol(path, "x"), on=["feed_id", "item_id"], how="left")["x"]
+        if col.null_count():
+            raise ValueError(f"{path}: нет скоров val для {col.null_count():,} кандидатов")
+        return col.to_numpy()
+
     zs = []
     for d in dirs:
-        col = base.join(zcol(d / "val_scores.parquet", "x"), on=["feed_id", "item_id"], how="left")["x"]
-        if col.null_count():
-            raise ValueError(f"{d.name}: нет скоров val для {col.null_count():,} кандидатов")
-        zs.append(col.to_numpy())
+        x = val_z(d / "val_scores.parquet")
+        if val_ft:
+            if (d / "val_scores_ftk.parquet").exists():
+                x = zf(fid, model_ft_share * val_z(d / "val_scores_ftk.parquet") + (1 - model_ft_share) * x)
+            else:
+                logger.info(f"{d.name}: нет val_scores_ftk — на val только ветка train")
+        zs.append(x)
     zs = np.stack(zs)
     full = zf(fid, w @ zs)
     n_full = ndcg_per_feed(fid, tgt, full)
+    long = np.unique(fid, return_counts=True)[1] >= 50  # порядок лент как у ndcg_per_feed — по возрастанию feed_id
     for i, d in enumerate(dirs):
         line = f"{d.name} (вес {w[i]:.3f}): val {ndcg_per_feed(fid, tgt, zs[i]).mean():.5f}"
         if len(dirs) > 2:
@@ -78,7 +102,8 @@ def main(a: float, ft_share: float, model_ft_share: float, name: str | None, mod
         f"{s:.1f} — {ndcg_per_feed(fid, tgt, (1 - s) * r20v + s * full).mean():.5f}" for s in (0.4, 0.5, 0.6, 0.7, 0.8)
     )
     logger.info(
-        f"ансамбль {len(dirs)}: val {n_full.mean():.5f}; {BASE} {ndcg_per_feed(fid, tgt, r20v).mean():.5f}; "
+        f"ансамбль {len(dirs)}: val {n_full.mean():.5f} (M < 50: {n_full[~long].mean():.5f}, M ≥ 50: "
+        f"{n_full[long].mean():.5f}); {BASE} {ndcg_per_feed(fid, tgt, r20v).mean():.5f}; "
         f"смесь с r20 по долям ансамбля: {mixes}"
     )
     if not name:
@@ -88,7 +113,9 @@ def main(a: float, ft_share: float, model_ft_share: float, name: str | None, mod
     cols = []
     for i, d in enumerate(dirs):
         tr = zcol(d / "test_scores.parquet", "tr")
-        ft_path = d / "test_scores_ft.parquet"
+        ft_path = d / f"test_scores_{ft_branch}.parquet"
+        if not ft_path.exists():
+            ft_path = d / "test_scores_ft.parquet"
         x = tr.join(zcol(ft_path, "ft"), on=["feed_id", "item_id"], how="left") if ft_path.exists() else tr
         expr = model_ft_share * pl.col("ft") + (1 - model_ft_share) * pl.col("tr") if ft_path.exists() else pl.col("tr")
         x = x.select("feed_id", "item_id", expr.alias("v")).with_columns(
@@ -100,7 +127,10 @@ def main(a: float, ft_share: float, model_ft_share: float, name: str | None, mod
         if len(t) != n0 or t[f"x{i}"].null_count():
             raise ValueError(f"{d.name}: не совпали строки test")
         cols.append(pl.col(f"x{i}") * float(w[i]))
-        logger.info(f"{d.name}: test — {'ft + train' if ft_path.exists() else 'только train'}")
+        kind = (
+            f"{ft_path.stem.removeprefix('test_scores_')} {model_ft_share:g} + train" if ft_path.exists() else "train"
+        )
+        logger.info(f"{d.name}: test — {kind}")
     x = pl.sum_horizontal(cols)
     t = t.with_columns(((x - x.mean().over("feed_id")) / (x.std().over("feed_id") + 1e-6)).fill_nan(0).alias("x"))
     out = Path(f"outputs/submissions/{name}.parquet")
