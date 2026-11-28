@@ -806,6 +806,12 @@ class Collate:
                 if getattr(d, "c_ext", None) is not None
                 else {}
             ),
+            # ветка дообучения на val (finetune_val.py --extra-ft): признаки только val / test
+            **(
+                {"c_ftx": pad((b, mm, d.c_ftx.shape[1]), d.c_ftx[c_rows], c_b, c_p, np.float32)}
+                if getattr(d, "c_ftx", None) is not None
+                else {}
+            ),
             **(
                 {
                     "c_pos": pad((b, mm), d.c_pos[c_rows], c_b, c_p, np.int64),
@@ -1125,6 +1131,24 @@ class HistoryRanker(nn.Module):
         self.last_prod = None  # скор головы прода последнего forward (если она есть)
         self.last_ne = None  # next-event лосс последнего forward на обучении (если он включён)
 
+    def add_ft_branch(self, mu: torch.Tensor, sd: torch.Tensor) -> None:
+        """Стадия дообучения на val по-hivaze: ветка признаков, которые есть только у val / test (батч «c_ftx»,
+        z по val + относительно ленты -> MLP 3n -> 2d -> d, последний слой нулевой: старт ровно с исходной модели), и
+        третья строка домен-эмбеддинга «дообучение на val» (копия строки случайного порядка), если домен есть."""
+        dim = self.head[1].in_features
+        dev = self.head[1].weight.device
+        self.register_buffer("ftx_mu", mu.float().to(dev))
+        self.register_buffer("ftx_sd", sd.float().to(dev))
+        n = len(mu)
+        self.ftx = nn.Sequential(nn.Linear(3 * n, 2 * dim), nn.GELU(), nn.Linear(2 * dim, dim)).to(dev)
+        nn.init.zeros_(self.ftx[-1].weight)
+        nn.init.zeros_(self.ftx[-1].bias)
+        if hasattr(self, "domain") and self.domain.num_embeddings == 2:
+            w = self.domain.weight.data
+            self.domain = nn.Embedding(3, w.shape[1]).to(dev)
+            self.domain.weight.data.copy_(torch.cat([w, w[1:2]], 0))
+            self.dom_row = 2
+
     def forward(self, b):
         c_emb, h_emb, h_mask = b["c_emb"], b["h_emb"], b["h_mask"]
         # «ручные» сходства: с пользователем, max/mean по истории, max по свежим 20 — сильные сигналы из EDA
@@ -1167,6 +1191,9 @@ class HistoryRanker(nn.Module):
             z = ((b["c_ext"] - self.ext_mu) / self.ext_sd).clamp(-EXTRA_CLIP, EXTRA_CLIP)
             x = x + self.ext(torch.cat([z, feed_relative(z, b["c_mask"])], -1))
             wide_parts.append(z)
+        if "c_ftx" in b and hasattr(self, "ftx"):
+            z = ((b["c_ftx"] - self.ftx_mu) / self.ftx_sd).clamp(-EXTRA_CLIP, EXTRA_CLIP)
+            x = x + self.ftx(torch.cat([z, feed_relative(z, b["c_mask"])], -1))
         if self.feed_rel:
             base = [c_f, torch.stack([s_user, s_max, s_mean, s_r20], -1)]
             base += ([c_cv] if c_cv is not None else []) + ([b["c_tab"]] if "c_tab" in b else [])
@@ -1211,8 +1238,8 @@ class HistoryRanker(nn.Module):
             if "p_rand" in b:
                 p = b["p_rand"].float()[:, None]
                 dom = (torch.cat([1 - p, p], 1) @ self.domain.weight)[:, None, :]
-            else:
-                dom = self.domain.weight[1][None, None, :]
+            else:  # val / test: строка случайного порядка; после add_ft_branch — строка «дообучение на val»
+                dom = self.domain.weight[getattr(self, "dom_row", 1)][None, None, :]
             x = x + dom
         ctx_in = self.h_norm(torch.cat([user, hist], 1))
         h_pad = torch.cat([torch.zeros_like(h_mask[:, :1]), ~h_mask], 1)  # токен пользователя всегда доступен
