@@ -283,6 +283,13 @@ def rescore_model(model_dir: str, workers: int) -> None:
 @click.option(
     "--shuf-pool", type=float, default=0.0, help="Доля шагов на последних 20% из пула перемешанных лент (hivaze: 0.02)."
 )
+@click.option(
+    "--next-event",
+    type=float,
+    default=0.0,
+    help="arch hv: вес next-event лосса на энкодер истории — действие среди 32 свежих событий по более старым "
+    "(InfoNCE, негативы — события других лент батча).",
+)
 @click.option("--explore", default=None, help="p лент train; по умолчанию CACHE_DIR/exploration/train.parquet.")
 @click.option("--tab-ple", type=int, default=0, help="Кусочно-линейное кодирование табличных признаков: число корзин.")
 @click.option("--feed-rel", is_flag=True, help="Признаки кандидата относительно соседей по ленте (z и отставание).")
@@ -375,6 +382,7 @@ def main(
     aux_pos,
     aux_temp,
     shuf_pool,
+    next_event,
     explore,
     init_from,
     item_ids,
@@ -480,6 +488,7 @@ def main(
         aux_pos=aux_pos,
         aux_temp=aux_temp,
         shuf_pool=shuf_pool,
+        next_event=next_event,
         optim=optim,
         sched=sched_name,
         prod_decay=prod_decay,
@@ -646,7 +655,7 @@ def main(
 
     best, best_scores, history, step = -1.0, None, [], 0
     for epoch in range(epochs):
-        t, run_loss = time.time(), 0.0
+        t, run_loss, run_ne = time.time(), 0.0, 0.0
         for i, b in enumerate(dl, 1):
             if pool_iter is not None and step >= cool and pool_rng.random() < shuf_pool:
                 b = next(pool_iter)
@@ -671,6 +680,9 @@ def main(
             if aux_pos > 0:  # hivaze: 0.5 до спада lr, затем линейно до 0.1 к концу
                 aw = aux_pos * (1.0 if step < cool else 1.0 - 0.8 * (step - cool) / max(1, total - cool))
                 loss = loss + aw * aux_pos_loss(model.last_prod, b["c_pos"], b["c_mask"], 1 - b["p_rand"], aux_temp)
+            if next_event > 0:
+                loss = loss + next_event * model.last_ne
+                run_ne += model.last_ne.item()
             if kd_iter is not None and i % kd_every == 0:
                 kb = next(kd_iter)
                 kb.pop("rows")
@@ -697,8 +709,11 @@ def main(
             step += 1
             run_loss += loss.item()
             if i % 200 == 0:
-                logger.info(f"эпоха {epoch + 1} шаг {i}/{len(dl)} loss {run_loss / 200:.4f} ({time.time() - t:.0f} с)")
-                run_loss = 0.0
+                ne = f", next-event {run_ne / 200:.3f}" if next_event > 0 else ""
+                logger.info(
+                    f"эпоха {epoch + 1} шаг {i}/{len(dl)} loss {run_loss / 200:.4f}{ne} ({time.time() - t:.0f} с)"
+                )
+                run_loss, run_ne = 0.0, 0.0
             if i % eval_every == 0 or i == len(dl):
                 m, s = val_metrics(eval_model, val, 256, workers, device)
                 if val_zone is not None:  # выбор шага — по своей зоне; общий NDCG пишем отдельно

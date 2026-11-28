@@ -54,6 +54,9 @@ N_TYPES = 16
 N_SOURCES = 32
 F_COLS = ["f1", "f2", "f3", "f4", "f5"]
 VIEW_TYPE = 1  # event_type просмотра; остальные — действия
+# next-event лосс (arch hv, --next-event): цель — действие среди NE_WINDOW свежих событий, до NE_TARGETS целей на ленту,
+# негативы — до NE_POOL событий других лент батча; косинус ≥ NE_COPY — копия объявления (не ключ и не негатив)
+NE_WINDOW, NE_TARGETS, NE_POOL, NE_TEMP, NE_COPY = 32, 8, 8192, 0.05, 0.97
 ID_BUCKETS = 1 << 23  # строк в таблице ID-эмбеддингов
 ID_DIM = 32
 _HASH_A = np.array([0x9E3779B1, 0x85EBCA77], dtype=np.uint64)  # два мультипликативных хеша
@@ -894,6 +897,8 @@ class GatedAttention(nn.Module):
         if bias is not None and hasattr(self, "sim_scale"):
             mask = bias[:, None].float() * self.sim_scale[None, :, None, None]
             mask = mask.masked_fill(ctx_pad[:, None, None, :], float("-inf")).to(q.dtype)
+        elif ctx_pad.dim() == 3:  # своя маска ключей у каждого запроса: (B, N, K)
+            mask = ~ctx_pad[:, None]
         else:
             mask = ~ctx_pad[:, None, None, :]
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=self.dropout if self.training else 0.0)
@@ -971,6 +976,29 @@ class HistoryRetrieval(nn.Module):
         return self.out((w[..., None].to(val.dtype) * val).sum(2))
 
 
+def next_event_targets(h_emb, h_mask, h_has, h_type, window: int = NE_WINDOW, n_targets: int = NE_TARGETS):
+    """Цели next-event лосса: до n_targets случайных действий (не просмотров) с эмбеддингом среди window свежих событий
+    (позиция 0 — самое свежее). Ключи цели на позиции k — события старше неё (j > k), кроме копий объявления-цели
+    (косинус ≥ NE_COPY: просмотр перед контактом, переразмещение) — иначе задача сводится к поиску копии.
+    Возвращает позиции целей (B, T), годность (B, T), маску ключей pad (B, T, K; True — нельзя), нормированные
+    эмбеддинги событий (B, K, D) и целей (B, T, D)."""
+    bsz, k_len, _ = h_emb.shape
+    dev = h_emb.device
+    w = min(window, k_len)
+    cand = h_has[:, :w] & (h_type[:, :w] != VIEW_TYPE)
+    r = torch.rand(bsz, w, device=dev).masked_fill(~cand, -1.0)
+    rv, tpos = r.topk(min(n_targets, w), -1)
+    with torch.autocast(device_type=dev.type, enabled=False):
+        e = F.normalize(h_emb.float(), dim=-1)
+        tgt = e.gather(1, tpos[..., None].expand(-1, -1, e.shape[-1]))
+        copy = torch.einsum("btd,bkd->btk", tgt, e) >= NE_COPY
+    older = torch.arange(k_len, device=dev)[None, None, :] > tpos[..., None]
+    allowed = h_mask[:, None, :] & older & ~copy
+    valid = (rv >= 0) & allowed.any(-1)
+    pad = ~allowed & valid[..., None]  # у негодных строк ключи открыты (без NaN в softmax); в лосс они не идут
+    return tpos, valid, pad, e, tgt
+
+
 class HistoryRanker(nn.Module):
     def __init__(
         self,
@@ -994,6 +1022,7 @@ class HistoryRanker(nn.Module):
         arch: str = "base",
         retr_slots: int = 16,
         domain: bool = False,
+        next_event: bool = False,
     ):
         super().__init__()
         if arch not in ("base", "hv"):
@@ -1002,6 +1031,8 @@ class HistoryRanker(nn.Module):
             raise ValueError("arch hv не поддерживает cat_tokens и hist_views")
         if domain and arch != "hv":
             raise ValueError("домен-эмбеддинг — только для arch hv")
+        if next_event and arch != "hv":
+            raise ValueError("next-event лосс — только для arch hv (нужен энкодер истории)")
         self.arch = arch
         if (
             sid
@@ -1073,6 +1104,9 @@ class HistoryRanker(nn.Module):
             self.c_norm = nn.LayerNorm(dim)
             self.retr = HistoryRetrieval(dim, retr_slots, dropout)
             self.h_enc = HVBlock(dim, heads, dropout)
+            if next_event:  # запрос «что дальше» к энкодеру истории и голова в пространство эмбеддингов объявлений
+                self.ne_query = nn.Parameter(torch.randn(dim) * 0.02)
+                self.ne_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, EMB_DIM))
             self.cross = nn.ModuleList(HVBlock(dim, heads, dropout, sim_bias=True) for _ in range(layers))
             self.sets = nn.ModuleList(HVBlock(dim, heads, dropout) for _ in range(layers))
             # линейный «скип» из числовых входов прямо в скор; нулевой на старте
@@ -1089,6 +1123,7 @@ class HistoryRanker(nn.Module):
         if prod_head:  # «мнение прода»: та же лента, цель — ранжирование продовой выдачи (pos в train)
             self.prod_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
         self.last_prod = None  # скор головы прода последнего forward (если она есть)
+        self.last_ne = None  # next-event лосс последнего forward на обучении (если он включён)
 
     def forward(self, b):
         c_emb, h_emb, h_mask = b["c_emb"], b["h_emb"], b["h_mask"]
@@ -1179,10 +1214,13 @@ class HistoryRanker(nn.Module):
             else:
                 dom = self.domain.weight[1][None, None, :]
             x = x + dom
-        ctx = self.h_norm(torch.cat([user, hist], 1))
+        ctx_in = self.h_norm(torch.cat([user, hist], 1))
         h_pad = torch.cat([torch.zeros_like(h_mask[:, :1]), ~h_mask], 1)  # токен пользователя всегда доступен
-        ctx = self.h_enc(ctx, h_pad)
+        ctx = self.h_enc(ctx_in, h_pad)
         h_has = h_mask & (h_emb.abs().sum(-1) > 0)
+        self.last_ne = None
+        if self.training and hasattr(self, "ne_head"):
+            self.last_ne = self._next_event(b, ctx_in[:, 1:], h_has)
         with torch.autocast(device_type=x.device.type, enabled=False):
             cos = torch.einsum("bmd,bhd->bmh", c_emb.float(), h_emb.float()) * h_has[:, None, :]
         x = x + self.retr(c_emb, h_emb, h_has, b["h_type"], b["h_src"], cos, b["c_miss"] > 0)
@@ -1197,6 +1235,43 @@ class HistoryRanker(nn.Module):
             if hasattr(self, "prod_head"):
                 self.last_prod = self.prod_head(x.float()).squeeze(-1).masked_fill(c_pad, -1e4)
         return out.masked_fill(c_pad, -1e4)
+
+    def _ne_encode(self, b, keys: torch.Tensor, tpos: torch.Tensor, pad: torch.Tensor) -> torch.Tensor:
+        """Запрос «что дальше» на позиции цели через блок энкодера истории — те же веса и нормировки, что у
+        self-attention основного прохода, но только по разрешённым ключам и без токена пользователя (вектор
+        пользователя посчитан на момент ленты и может «знать» про само действие)."""
+        if "h_spos" in b:
+            pe = self.h_spos(b["h_spos"].gather(1, tpos))
+        else:
+            pe = self.h_pos(tpos.clamp_max(self.hist_len - 1))
+        q = self.h_norm(self.ne_query + pe)
+        enc = self.h_enc
+        out = q + enc.drop(enc.attn(enc.nq(q), enc.nq(keys), pad))
+        return out + enc.drop(enc.ffn(enc.nf(out)))
+
+    def _next_event(self, b, keys: torch.Tensor, h_has: torch.Tensor) -> torch.Tensor:
+        """next-event лосс (непроверенная идея hivaze): по событиям старше цели предсказать действие пользователя среди
+        свежих событий истории. InfoNCE по косинусу с эмбеддингом объявления-цели; негативы — события других лент
+        батча (кроме копий цели). Учит энкодер истории и общие проекции событий на 460 млн событий, а не 5.5 млн
+        кликов."""
+        tpos, valid, pad, e, tgt = next_event_targets(b["h_emb"], b["h_mask"], h_has, b["h_type"])
+        out = self._ne_encode(b, keys, tpos, pad)
+        if not valid.any():
+            return out.sum() * 0.0
+        dev = e.device
+        bsz, k_len = h_has.shape
+        with torch.autocast(device_type=dev.type, enabled=False):
+            p = F.normalize(self.ne_head(out.float()), dim=-1)[valid]
+            t = tgt[valid]
+            q_feed = torch.arange(bsz, device=dev)[:, None].expand_as(valid)[valid]
+            pool_i = h_has.reshape(-1).nonzero().squeeze(1)
+            if len(pool_i) > NE_POOL:
+                pool_i = pool_i[torch.randperm(len(pool_i), device=dev)[:NE_POOL]]
+            pool = e.reshape(-1, e.shape[-1])[pool_i]
+            bad = (q_feed[:, None] == (pool_i // k_len)[None, :]) | (t @ pool.T >= NE_COPY)
+            neg = (p @ pool.T / NE_TEMP).masked_fill(bad, float("-inf"))
+            logits = torch.cat([(p * t).sum(-1, keepdim=True) / NE_TEMP, neg], 1)
+            return (torch.logsumexp(logits, 1) - logits[:, 0]).mean()
 
     @staticmethod
     def _view_pad(view: str, b, h_pad: torch.Tensor) -> torch.Tensor:
@@ -1380,4 +1455,5 @@ def build_model(cfg: dict) -> HistoryRanker:
         arch=cfg.get("arch", "base"),
         retr_slots=cfg.get("retr_slots", 16),
         domain=cfg.get("domain", False),
+        next_event=cfg.get("next_event", 0) > 0,
     )
