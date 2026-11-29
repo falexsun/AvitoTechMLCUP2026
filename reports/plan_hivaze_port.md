@@ -183,8 +183,9 @@ MLP с нулевым выходом и lr ×10, третья строка до�
   данные — симлинк `artifacts/data/competition` → наш `data/raw/competition`.
 - Шаг 1 (01_flatten): train 3 151 208 лент, 246 745 836 кандидатов; val 1 389 971 и test 2 904 806 кандидатов — числа
   совпали с их записями. 18 ГБ массивов, 2 мин 42 с, пик RSS 45 ГБ.
-- Шаг 2 (02_build_features: counts, covisitation, context, exposure, exploration `--refit-proxy`) идёт рядом с d192
-  (дольше их 33 мин: co-visitation делит CPU с загрузкой данных d192; d192 на это время медленнее в ~2 раза).
+- Шаг 2 (02_build_features: counts, covisitation, context, exposure, exploration `--refit-proxy`) — готов за 1 ч 22 мин
+  (у них 33 мин; co-visitation 41 мин делила CPU с загрузкой данных d192, d192 на это время шла в ~2 раза медленнее),
+  пик RSS 43 ГБ (как у них), 29 таблиц на сплит, 28 ГБ; новая модель позиции и `train_prandom.npz` для 2.75 млн лент.
 - Энкодер траекторий (6 из 34 входов, у них +0.0008 на 10 эпохах) не строим: корпус 79 ГБ + 10 чекпоинтов по 7–21 ГБ
   при 131 ГБ свободного диска. Рецепты `configs/recipes/model_full_noenc.toml` (28 входов) и
   `teacher_hard_label_noenc.toml` (их click-label: d 128, 10 эпох, Muon + WSD 2e-3, батчи ≤ 32 768 кандидатов,
