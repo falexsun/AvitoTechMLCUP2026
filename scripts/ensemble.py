@@ -4,7 +4,8 @@
 val — по val_scores.parquet (ветки только train, val не видели): NDCG каждой модели, z-среднего всех, вклад каждой
 (Δ «все» − «все без неё» ± SE по лентам) и смесь с r20 при нескольких долях (справочно: веса r20 подобраны на val).
 test — у каждой модели x_i = z(0.5 · z(test_scores_ft) + 0.5 · z(test_scores)) (нет ft — только train), X = z(Σ w_i x_i),
-итог = (1 − a) · z(r20mix) + a · X; --a 1 — без r20. Вес модели — суффикс «:w» (по умолчанию 1, нормируются).
+итог = (1 − a) · z(r20mix) + a · X; --a 1 — без r20. Вес модели — суффикс «:w» (по умолчанию 1, нормируются); «:w:s» — своя доля ветки ft у этой модели
+(вместо --model-ft-share; так сети hivaze берут свою смесь 0.5 / 0.5).
 --ft-branch ftk — на test вместо test_scores_ft брать test_scores_ftk (дообучение по фолдам, `finetune_val.py --folds`;
 у модели без него — ft). --val-ft — на val смешать ветку train с OOF-скорами ветки ftk (val_scores_ftk) в той же доле
 --model-ft-share, что и на test: честная оценка ансамбля с дообученными ветками (у модели без OOF — только train).
@@ -37,10 +38,11 @@ def zf(fid: np.ndarray, x: np.ndarray) -> np.ndarray:
     )
 
 
-def parse(spec: str) -> tuple[Path, float]:
-    path, _, w = spec.partition(":")
+def parse(spec: str) -> tuple[Path, float, float | None]:
+    path, _, rest = spec.partition(":")
+    w, _, share = rest.partition(":")
     p = Path(path)
-    return (p if p.exists() else MODELS_DIR / path), float(w or 1)
+    return (p if p.exists() else MODELS_DIR / path), float(w or 1), (float(share) if share else None)
 
 
 @click.command()
@@ -61,7 +63,8 @@ def main(
     models: tuple[str, ...],
 ):
     specs = [parse(m) for m in models]
-    dirs, w = [d for d, _ in specs], np.array([wi for _, wi in specs])
+    dirs, w = [d for d, _, _ in specs], np.array([wi for _, wi, _ in specs])
+    shares = [model_ft_share if s is None else s for _, _, s in specs]
     w = w / w.sum()
     val = pl.read_parquet(impression_files("val"), columns=["feed_id", "item_id", "target"]).explode(
         ["item_id", "target"]
@@ -76,11 +79,11 @@ def main(
         return col.to_numpy()
 
     zs = []
-    for d in dirs:
+    for d, share in zip(dirs, shares, strict=True):
         x = val_z(d / "val_scores.parquet")
         if val_ft:
             if (d / "val_scores_ftk.parquet").exists():
-                x = zf(fid, model_ft_share * val_z(d / "val_scores_ftk.parquet") + (1 - model_ft_share) * x)
+                x = zf(fid, share * val_z(d / "val_scores_ftk.parquet") + (1 - share) * x)
             else:
                 logger.info(f"{d.name}: нет val_scores_ftk — на val только ветка train")
         zs.append(x)
@@ -117,7 +120,8 @@ def main(
         if not ft_path.exists():
             ft_path = d / "test_scores_ft.parquet"
         x = tr.join(zcol(ft_path, "ft"), on=["feed_id", "item_id"], how="left") if ft_path.exists() else tr
-        expr = model_ft_share * pl.col("ft") + (1 - model_ft_share) * pl.col("tr") if ft_path.exists() else pl.col("tr")
+        sh = shares[i]
+        expr = sh * pl.col("ft") + (1 - sh) * pl.col("tr") if ft_path.exists() else pl.col("tr")
         x = x.select("feed_id", "item_id", expr.alias("v")).with_columns(
             ((pl.col("v") - pl.col("v").mean().over("feed_id")) / (pl.col("v").std().over("feed_id") + 1e-6))
             .fill_nan(0)
@@ -127,9 +131,7 @@ def main(
         if len(t) != n0 or t[f"x{i}"].null_count():
             raise ValueError(f"{d.name}: не совпали строки test")
         cols.append(pl.col(f"x{i}") * float(w[i]))
-        kind = (
-            f"{ft_path.stem.removeprefix('test_scores_')} {model_ft_share:g} + train" if ft_path.exists() else "train"
-        )
+        kind = f"{ft_path.stem.removeprefix('test_scores_')} {sh:g} + train" if ft_path.exists() else "train"
         logger.info(f"{d.name}: test — {kind}")
     x = pl.sum_horizontal(cols)
     t = t.with_columns(((x - x.mean().over("feed_id")) / (x.std().over("feed_id") + 1e-6)).fill_nan(0).alias("x"))
