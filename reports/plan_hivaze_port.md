@@ -461,3 +461,13 @@ Public ens25 (0.39365, +0.00013 к ens21 при +0.0005 на val) показал
   стоит (по просьбе пользователя). Пул 4 учеников popularity-light — 0.40038. Сабмиты-пара для Public:
   `ens18_our6_mix15x8_mix23x4` (val 0.40102) и `ens22_our6_mix15x8_mix23x4_pl02` (+ пул popularity-light с долей
   0.2, val 0.40114); корреляция с ens25 на test 0.9988 / 0.9984.
+
+## Учитель третьего поколения mix31 (02.12, run_hvz9)
+
+- Public: ens18 (без popularity-light) 0.39377, ens22 (с ними, доля 0.2) 0.39380. Поколение учителя переносится на
+  Public, popularity-light — почти нет.
+- `teacher_mix31.toml`: дампы mix23 + `dump_mix23st4` (hvz_st192_mix23_s971–974) + `dump_mix23pl4`
+  (hvz_pl192_mix23_s981–984), 31 сеть; собран в 19:12 UTC — 31 сеть в 6 дампах (dump popularity-light прошёл).
+- `student_wide_mix31.toml` — student_wide_mix23 с `teacher = "mix31"`; сети `hvz_st192_mix31_s991–994`.
+- После них в той же очереди — `hvz_st192_mix23_s975–978`. Каждый ученик ~2 ч + дообучение ~7 мин; вся очередь
+  ~17 ч, старт 18:37 UTC 02.12, конец ~12:00 UTC 03.12.
