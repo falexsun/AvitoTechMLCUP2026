@@ -1334,4 +1334,6 @@ val, `scripts/paired_diff.py`, база `hv_base` = v2 + covis/w5_q64, val 0.370
 
 Остальное: Cheburek254 — десятки веток отчётов до 01.12, лучший Public 0.3645; zar1xxx/avito-hackaton2026 — копия
 shertwg (val ~0.370); VladimirovArtem/listing-rank — другой набор данных; 1n6ty, Sonecka7 — пустые. hivaze — без
-новых коммитов после 20.11. z0tedd и andrew52522 удалены (404). Поиск по коду GitHub не повторён — нужен вход.
+новых коммитов после 20.11. z0tedd и andrew52522 удалены (404). Поиск по коду GitHub (с логином, 13 запросов по колонкам датасета и названию)
+новых репо не дал — только hivaze, Budad22, platonpotemkin51-source, waki-zashi. Поиск по коммитам нашёл
+Lainterus1/AvitoTech_ML_Cup_2026, Arslan203/Avito-2026, Fle3n/AvitoCup2026 — все весеннего кубка (май 2026, другая задача).
