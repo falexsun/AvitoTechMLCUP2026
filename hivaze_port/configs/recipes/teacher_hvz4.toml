@@ -1,0 +1,6 @@
+# Наш учитель (30.11): центрированное среднее train-скоров 4 сетей hvz_click_noenc_s951–954 (teacher_hard_label_noenc).
+name = "hvz4"
+
+[[dumps]]
+file = "dump_hvz4"
+members = ["hvz_click_noenc_s951", "hvz_click_noenc_s952", "hvz_click_noenc_s953", "hvz_click_noenc_s954"]

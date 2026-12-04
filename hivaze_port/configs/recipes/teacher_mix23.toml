@@ -1,0 +1,21 @@
+# Наш учитель второго поколения (01.12): учитель mix15 (8 сетей hvz click-label + наш gen3 из 7 сетей) плюс
+# 8 его учеников hvz_st192_mix15_s961–968 (пул 4 из них на val 0.40040).
+name = "mix23"
+
+[[dumps]]
+file = "dump_hvz4"
+members = ["hvz_click_noenc_s951", "hvz_click_noenc_s952", "hvz_click_noenc_s953", "hvz_click_noenc_s954"]
+
+[[dumps]]
+file = "dump_hvz5558"
+members = ["hvz_click_noenc_s955", "hvz_click_noenc_s956", "hvz_click_noenc_s957", "hvz_click_noenc_s958"]
+
+[[dumps]]
+file = "dump_our_gen3"
+members = ["nn_hybrid_e12_kd05_cf", "nn_hybrid_e12_hv", "nn_hybrid_e12_hv_kd05_cf_aux", "nn_hybrid_e12_hv_kd05_cf_aux_t2",
+           "hvA_t2_s72", "hvA_t2_s73", "hvA_t2_s74"]
+
+[[dumps]]
+file = "dump_mix15st8"
+members = ["hvz_st192_mix15_s961", "hvz_st192_mix15_s962", "hvz_st192_mix15_s963", "hvz_st192_mix15_s964",
+           "hvz_st192_mix15_s965", "hvz_st192_mix15_s966", "hvz_st192_mix15_s967", "hvz_st192_mix15_s968"]

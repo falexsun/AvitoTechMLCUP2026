@@ -1,0 +1,36 @@
+# Наш учитель пятого поколения (03.12): mix36 + 4 его ученика hvz_st192_mix36_s1001–1004.
+name = "mix40"
+
+[[dumps]]
+file = "dump_hvz4"
+members = ["hvz_click_noenc_s951", "hvz_click_noenc_s952", "hvz_click_noenc_s953", "hvz_click_noenc_s954"]
+
+[[dumps]]
+file = "dump_hvz5558"
+members = ["hvz_click_noenc_s955", "hvz_click_noenc_s956", "hvz_click_noenc_s957", "hvz_click_noenc_s958"]
+
+[[dumps]]
+file = "dump_our_gen3"
+members = ["nn_hybrid_e12_kd05_cf", "nn_hybrid_e12_hv", "nn_hybrid_e12_hv_kd05_cf_aux", "nn_hybrid_e12_hv_kd05_cf_aux_t2",
+           "hvA_t2_s72", "hvA_t2_s73", "hvA_t2_s74"]
+
+[[dumps]]
+file = "dump_mix15st8"
+members = ["hvz_st192_mix15_s961", "hvz_st192_mix15_s962", "hvz_st192_mix15_s963", "hvz_st192_mix15_s964",
+           "hvz_st192_mix15_s965", "hvz_st192_mix15_s966", "hvz_st192_mix15_s967", "hvz_st192_mix15_s968"]
+
+[[dumps]]
+file = "dump_mix23st4"
+members = ["hvz_st192_mix23_s971", "hvz_st192_mix23_s972", "hvz_st192_mix23_s973", "hvz_st192_mix23_s974"]
+
+[[dumps]]
+file = "dump_mix23pl4"
+members = ["hvz_pl192_mix23_s981", "hvz_pl192_mix23_s982", "hvz_pl192_mix23_s983", "hvz_pl192_mix23_s984"]
+
+[[dumps]]
+file = "dump_gen4st5"
+members = ["hvz_st192_mix31_s991", "hvz_st192_mix31_s992", "hvz_st192_mix31_s993", "hvz_st192_mix31_s994", "hvz_st192_mix23_s975"]
+
+[[dumps]]
+file = "dump_mix36st4"
+members = ["hvz_st192_mix36_s1001", "hvz_st192_mix36_s1002", "hvz_st192_mix36_s1003", "hvz_st192_mix36_s1004"]

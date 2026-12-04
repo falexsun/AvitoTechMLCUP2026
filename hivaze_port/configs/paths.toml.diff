@@ -1,0 +1,17 @@
+diff --git a/configs/paths.toml b/configs/paths.toml
+index de7e9ca..c8645d0 100644
+--- a/configs/paths.toml
++++ b/configs/paths.toml
+@@ -35,6 +35,12 @@ probability = "artifacts/exploration/train_prandom.npz"     # per train feed: p_
+ dumps = "artifacts/teachers"                       # summed train scores of groups of members: teacher_<group>.npy, member count in teacher_<group>.n
+ mean11 = "artifacts/teachers/teacher_mean11.npy"   # teacher of the full-view, popularity-light and popularity-free students: centred mean of 11 click-label members
+ mean25 = "artifacts/teachers/teacher_mean25.npy"   # teacher of the _t25 students: centred mean of 25 click-label members
++hvz4 = "artifacts/teachers/teacher_hvz4.npy"     # наш учитель (30.11): центрированное среднее 4 сетей hvz_click_noenc_s951–954
++mix15 = "artifacts/teachers/teacher_mix15.npy"   # наш учитель (01.12): 8 сетей hvz click-label + наш gen3 (7 сетей)
++mix23 = "artifacts/teachers/teacher_mix23.npy"   # наш учитель (01.12): mix15 + 8 его учеников
++mix31 = "artifacts/teachers/teacher_mix31.npy"   # наш учитель (02.12): mix23 + 4 его ученика + 4 ученика popularity-light
++mix36 = "artifacts/teachers/teacher_mix36.npy"   # наш учитель (03.12): mix31 + 4 его ученика + ученик mix23 s975
++mix40 = "artifacts/teachers/teacher_mix40.npy"   # наш учитель (03.12): mix36 + 4 его ученика
+ 
+ [encoder.corpus]                           # token, target and count arrays of the trajectory-encoder corpora
+ all = "artifacts/data/pretrain"                      # train + val + test snapshots; the no_test models read it without its test sequences

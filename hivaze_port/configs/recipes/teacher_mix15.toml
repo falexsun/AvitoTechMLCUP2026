@@ -1,0 +1,17 @@
+# Наш учитель (01.12): центрированное среднее train-скоров 8 сетей hvz click-label (teacher_hard_label_noenc,
+# сиды 951–958) и нашего учителя gen3 — 7 наших сетей, переведённых в порядок плоских массивов
+# (AvitoTechMLCUP2026/scripts/teacher_to_hivaze.py, шкала ×1.076 к std по лентам teacher_hvz4).
+name = "mix15"
+
+[[dumps]]
+file = "dump_hvz4"
+members = ["hvz_click_noenc_s951", "hvz_click_noenc_s952", "hvz_click_noenc_s953", "hvz_click_noenc_s954"]
+
+[[dumps]]
+file = "dump_hvz5558"
+members = ["hvz_click_noenc_s955", "hvz_click_noenc_s956", "hvz_click_noenc_s957", "hvz_click_noenc_s958"]
+
+[[dumps]]
+file = "dump_our_gen3"
+members = ["nn_hybrid_e12_kd05_cf", "nn_hybrid_e12_hv", "nn_hybrid_e12_hv_kd05_cf_aux", "nn_hybrid_e12_hv_kd05_cf_aux_t2",
+           "hvA_t2_s72", "hvA_t2_s73", "hvA_t2_s74"]

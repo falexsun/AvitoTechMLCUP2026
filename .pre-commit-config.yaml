@@ -1,3 +1,5 @@
+# hivaze_port/ — копии файлов с сервера (рецепты и скрипты на коде hivaze) без правок
+exclude: ^hivaze_port/
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0

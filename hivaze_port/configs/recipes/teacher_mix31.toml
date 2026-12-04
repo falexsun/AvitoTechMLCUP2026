@@ -1,0 +1,29 @@
+# Наш учитель третьего поколения (02.12): учитель mix23 (23 сети) плюс 4 его ученика hvz_st192_mix23_s971–974 и
+# 4 ученика popularity-light hvz_pl192_mix23_s981–984 (на Public ens18 0.39377, ens22 0.39380).
+name = "mix31"
+
+[[dumps]]
+file = "dump_hvz4"
+members = ["hvz_click_noenc_s951", "hvz_click_noenc_s952", "hvz_click_noenc_s953", "hvz_click_noenc_s954"]
+
+[[dumps]]
+file = "dump_hvz5558"
+members = ["hvz_click_noenc_s955", "hvz_click_noenc_s956", "hvz_click_noenc_s957", "hvz_click_noenc_s958"]
+
+[[dumps]]
+file = "dump_our_gen3"
+members = ["nn_hybrid_e12_kd05_cf", "nn_hybrid_e12_hv", "nn_hybrid_e12_hv_kd05_cf_aux", "nn_hybrid_e12_hv_kd05_cf_aux_t2",
+           "hvA_t2_s72", "hvA_t2_s73", "hvA_t2_s74"]
+
+[[dumps]]
+file = "dump_mix15st8"
+members = ["hvz_st192_mix15_s961", "hvz_st192_mix15_s962", "hvz_st192_mix15_s963", "hvz_st192_mix15_s964",
+           "hvz_st192_mix15_s965", "hvz_st192_mix15_s966", "hvz_st192_mix15_s967", "hvz_st192_mix15_s968"]
+
+[[dumps]]
+file = "dump_mix23st4"
+members = ["hvz_st192_mix23_s971", "hvz_st192_mix23_s972", "hvz_st192_mix23_s973", "hvz_st192_mix23_s974"]
+
+[[dumps]]
+file = "dump_mix23pl4"
+members = ["hvz_pl192_mix23_s981", "hvz_pl192_mix23_s982", "hvz_pl192_mix23_s983", "hvz_pl192_mix23_s984"]
