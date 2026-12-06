@@ -1,0 +1,55 @@
+# Наш вариант (07.12): model_full_noenc шире — d 256 (проба ширины ученика), остальное как в model_full_noenc.
+# The full-view students of the final ensembles use this recipe.
+
+[model]
+d_model = 256            # width of every token (у model_full_noenc 192)
+n_heads = 4
+n_history_layers = 1     # self-attention blocks over [user, history]
+n_blocks = 2             # (candidates -> history, candidates -> candidates) pairs
+ffn_multiplier = 2
+dropout = 0.1
+retrieval_slots = 16     # history items retrieved per candidate
+n_finetune_extras = 0    # the fine-tune stage sets 42
+
+[view]
+# One entry per pre-computed input, in the column order of the dense block.
+#   file        array <feature cache>/<split>/<file>.npy
+#   scaling     log_count = log1p(max(x, 0)); clip_5, clip_10 = clip to that range;
+#               presence = 1 where the stored value exists
+#   rank_and_z  also feed the within-feed percentile rank and z-score (computed in the model)
+#   keep_raw    false: only the rank and z-score enter, because the raw scale differs between splits
+inputs = [
+  # Co-visitation of the candidate with the items of the feed's history, in other users' sequences.
+  { file = "seq_cv_invd20", scaling = "log_count", rank_and_z = true },
+  { file = "seq_cv_pop", scaling = "log_count" },
+  { file = "seq_cv_norm", scaling = "log_count" },
+  # Occurrences of the item in history snapshots (all events, event types 1 to 4),
+  # without the later snapshots of the same user.
+  { file = "it_hist_all_luo", scaling = "log_count", rank_and_z = true },
+  { file = "it_hist_et1_luo", scaling = "log_count" },
+  { file = "it_hist_et2_luo", scaling = "log_count" },
+  { file = "it_hist_et3_luo", scaling = "log_count" },
+  { file = "it_hist_et4_luo", scaling = "log_count" },
+  # Content-similarity neighbours among the candidates of the feed.
+  { file = "ctx_nd_hcent", scaling = "clip_10" },
+  { file = "ctx_nd_knn_f1", scaling = "clip_10" },
+  { file = "ctx_nd_knn_h", scaling = "clip_10" },
+  { file = "ctx_nd_knn_h_dev", scaling = "clip_10" },
+  { file = "ctx_nd_knn_u", scaling = "clip_10" },
+  { file = "ctx_nd_knn_u_dev", scaling = "clip_10" },
+  { file = "ctx_nd_max", scaling = "clip_10" },
+  { file = "ctx_nd_top5h", scaling = "clip_10" },
+  { file = "ctx_nd_top5u", scaling = "clip_10" },
+  { file = "ctx_nd_ucent", scaling = "clip_10" },
+  # How the candidates compete for the newest history items: hard ranks, then softmax shares.
+  { file = "ctx_hn_top1w", scaling = "clip_10" },
+  { file = "ctx_hn_rrw", scaling = "clip_10" },
+  { file = "ctx_hn_bestrk", scaling = "clip_10" },
+  { file = "ctx_hn_margin", scaling = "clip_10" },
+  { file = "ctx_hn_soft05", scaling = "clip_10" },
+  { file = "ctx_hn_e1_rrw", scaling = "clip_10" },
+  { file = "ctx_hs_mutual", scaling = "clip_10" },
+  { file = "ctx_hs_k128", scaling = "clip_10" },
+  { file = "ctx_hs_e1", scaling = "clip_10" },
+  { file = "ctx_hs_t10", scaling = "clip_10" },
+]
