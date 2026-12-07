@@ -1,11 +1,11 @@
 #!/bin/bash
 # Финальные ансамбли после run_hvz10 (08.12): наши 6 + ученики mix36 / mix40 / mix44 / mix48 + popularity-light (доля 0.2,
-# вес каждой A / 16). Ждёт «hvz10: ГОТОВО» и ≥ 30 ГБ свободной RAM (параллельно идёт KD1). Журнал — logs/hv/ens_final.log.
+# вес каждой A / 16). Ждёт «hvz10: ГОТОВО» и ≥ 15 ГБ доступной RAM (параллельно KD1 ~95 ГБ и дообучение ~8 ГБ; ensemble.py берёт ~5–10 ГБ). Журнал — logs/hv/ens_final.log.
 cd ~/projects/AvitoTechMLCUP2026; export PATH=$HOME/.local/bin:$PATH
 export OMP_NUM_THREADS=8 POLARS_MAX_THREADS=8
 until grep -q "hvz10: ГОТОВО" logs/hv/progress.txt; do sleep 60; done
-sleep 900
-until [ $(free -g | awk "/^Mem:/{print \$7}") -ge 30 ]; do sleep 60; done
+sleep 60
+until [ $(free -g | awk "/^Mem:/{print \$7}") -ge 15 ]; do sleep 60; done
 echo "старт $(date -u +%H:%M) UTC"
 d() { ls -d outputs/models/*_fa_$1 2>/dev/null | tail -1; }
 O=""; for m in nn_hybrid_e12_kd05_cf nn_hybrid_e12_hv nn_hybrid_e12_hv_kd05_cf_aux_t2 hvA_t2_s73 hvA_t2_s74 hvA_t3_d192_s75; do O="$O $(d $m):1:1"; done
