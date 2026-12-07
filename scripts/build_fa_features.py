@@ -145,7 +145,11 @@ def main():
             for i, path in enumerate(files, 1):
                 df = one_file(path, emb)
                 if df.select(KEYS).n_unique() != len(df):
-                    raise ValueError(f"Дубли (feed_id,item_id): {path}")
+                    # В train лента иногда содержит объявление дважды; признаки FA зависят только от категории
+                    # и истории ленты, у повторов они одинаковые — оставляем первую строку (load_extra берёт её же).
+                    if split != "train":
+                        raise ValueError(f"Дубли (feed_id,item_id): {path}")
+                    df = df.unique(KEYS, keep="first", maintain_order=True)
                 table = df.to_arrow()
                 if writer is None:
                     writer = pq.ParquetWriter(tmp, table.schema, compression="zstd")
