@@ -644,3 +644,8 @@ ens27 / ens23 / ens19 из `ens_final.sh`: лучший val и два вариа
 Старт 11:38 UTC (`hivaze_port/queues/run_hvz11.sh`): popularity-light на учителе mix48 `hvz_pl192_mix48_s1041–1042`
 (в ансамбле 4 popularity-light с учителем mix23), затем обычные `hvz_st_mix48_s1035–1036`. Ограничитель — 17:00 UTC:
 при старте в 11:38 успевают только оба popularity-light (~13:40 и ~15:45 UTC); обычным нужен запуск позже 17:00.
+- Решение пользователя «Yes, the third one»: `hivaze_port/queues/run_hvz11b.sh` после run_hvz11 запускает
+  `hvz_st_mix48_s1035` (не позже 17:20 UTC, конец ~17:55 UTC); четвёртого (s1036) не ставим.
+- `hivaze_port/ensembles/ens_late.sh` сам собирает ансамбли: после двух popularity-light (~15:50 UTC) — ens23 / ens27
+  с pl, заменёнными новыми (pl48 ×2) и добавленными к старым (pl23 ×4 + pl48 ×2); после s1035 (~18:00 UTC) — то же с
+  mix48 ×4.
